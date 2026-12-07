@@ -51,3 +51,6 @@ node_modules/
 .pnpm-store/
 
 /packages/ssh/.ssh-launcher-test-*/
+
+# plan-task working scratchpads (analysis/business/decomposition/parallelization notes); never committed.
+.specs/scratchpad/
