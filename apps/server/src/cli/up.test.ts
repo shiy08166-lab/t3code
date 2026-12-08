@@ -17,6 +17,7 @@ import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as BootService from "../cloud/bootService.ts";
+import { hostShellWord } from "./invocation.ts";
 import { upsertServiceEnv } from "./service.ts";
 import { connectEnabled, planRoutes, statusCommand, upCommand } from "./up.ts";
 
@@ -402,8 +403,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
           ),
         ),
       );
+      const platform = HostProcess.Platform.defaultValue();
+      // resolveHostCliCommand quotes every argument per platform (hostShellWord), so the
+      // expected hint lines must render the same way instead of POSIX-only literals.
+      const renderHint = (line: string) =>
+        line
+          .replaceAll("--no-lan", hostShellWord(platform, "--no-lan"))
+          .replaceAll("--base-dir", hostShellWord(platform, "--base-dir"))
+          .replaceAll("<baseDir>", hostShellWord(platform, baseDir));
       for (const line of input.prints ?? []) {
-        expect(lines.join("\n")).toContain(line.replace("<baseDir>", baseDir));
+        expect(lines.join("\n")).toContain(renderHint(line));
       }
       if (input.omits !== undefined) {
         expect(lines.join("\n")).not.toContain(input.omits);

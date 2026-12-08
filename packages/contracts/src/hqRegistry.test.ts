@@ -5,8 +5,14 @@ import {
   EMPTY_HQ_REGISTRY,
   HQ_MESSAGE_CAP_PER_ROOM,
   HQ_MUTE_WINDOW_MS,
+  HQ_TASK_TRANSITIONS,
+  HQ_UNPROVISIONED_SEAT_THREAD_ID,
+  HqAgentSetting,
+  HqMessageKind,
   HqRegistry,
-  type HqAgentSetting,
+  HqTaskSetting,
+  type HqContextSetting,
+  type HqInternalMessageSetting,
   type HqMessageSetting,
   type HqRegistry as HqRegistryType,
   hqMembershipAutoDecision,
@@ -14,11 +20,14 @@ import {
   hqMessagesForRoom,
   hqAgentEnvironmentId,
   hqModeratorRecords,
+  hqRegistryAppendInternalMessage,
   hqRegistryAppendMessage,
   hqRegistryDropMessages,
   hqRegistryMarkRead,
   hqRegistryRetractAction,
   hqRegistrySetMessageDelivery,
+  hqRegistrySetTaskStatus,
+  hqRegistryUpsertTask,
   hqRoomDispatchTargets,
   hqRoomModeratorKey,
   hqRoomMutedAgentKeys,
@@ -38,6 +47,14 @@ const agent = (key: string, admission?: "admitted" | "pending"): HqAgentSetting 
 });
 
 const decodeRegistry = Schema.decodeSync(HqRegistry);
+const encodeRegistry = Schema.encodeSync(HqRegistry);
+const decodeTask = Schema.decodeSync(HqTaskSetting);
+const encodeTask = Schema.encodeSync(HqTaskSetting);
+const decodeAgent = Schema.decodeSync(HqAgentSetting);
+const encodeAgent = Schema.encodeSync(HqAgentSetting);
+const decodeMessageKind = Schema.decodeSync(HqMessageKind);
+const decodeUnknownTask = Schema.decodeUnknownSync(HqTaskSetting);
+const decodeUnknownMessageKind = Schema.decodeUnknownSync(HqMessageKind);
 
 const baseRegistry: HqRegistryType = {
   ...EMPTY_HQ_REGISTRY,
@@ -292,5 +309,264 @@ describe("HqAgentSetting environment", () => {
   it("decodes a registry written before seats could be bound", () => {
     const registry = decodeRegistry(baseRegistry);
     expect(registry.agents.every((candidate) => candidate.environmentId === undefined)).toBe(true);
+  });
+});
+
+describe("HqTaskSetting additive fields (Step 2)", () => {
+  it("decodes an old task row with none of the new fields, leaving them absent", () => {
+    const decoded = decodeTask({
+      id: "t1",
+      title: "Old",
+      roomId: "room-1",
+      status: "proposed",
+    });
+    expect(decoded.attempt).toBeUndefined();
+    expect(decoded.retryOf).toBeUndefined();
+    expect(decoded.dependsOn).toBeUndefined();
+    expect(decoded.dispatchOrigin).toBeUndefined();
+  });
+
+  it("round-trips a new task row carrying attempt/retryOf/dependsOn/dispatchOrigin", () => {
+    const decoded = decodeTask({
+      id: "t2",
+      title: "Retry",
+      roomId: "room-1",
+      status: "proposed",
+      attempt: 2,
+      retryOf: "t1",
+      dependsOn: ["A"],
+      dispatchOrigin: "moderator",
+    });
+    expect(decoded.attempt).toBe(2);
+    expect(decoded.retryOf).toBe("t1");
+    expect(decoded.dependsOn).toEqual(["A"]);
+    expect(decoded.dispatchOrigin).toBe("moderator");
+    const encoded = encodeTask(decoded);
+    expect(encoded).toMatchObject({
+      attempt: 2,
+      retryOf: "t1",
+      dependsOn: ["A"],
+      dispatchOrigin: "moderator",
+    });
+    expect(decodeTask(encoded)).toEqual(decoded);
+  });
+
+  it("rejects a dispatchOrigin outside the moderator/user/system union", () => {
+    expect(() =>
+      decodeUnknownTask({
+        id: "t3",
+        title: "Bad",
+        roomId: "room-1",
+        status: "proposed",
+        dispatchOrigin: "robot",
+      }),
+    ).toThrow();
+  });
+
+  it("preserves dependsOn through hqRegistryUpsertTask insert and replace", () => {
+    let registry = decodeRegistry(baseRegistry);
+    const task = decodeTask({
+      id: "t",
+      title: "T",
+      roomId: "room-1",
+      status: "proposed",
+      dependsOn: ["A", "B"],
+    });
+    registry = hqRegistryUpsertTask(registry, task);
+    expect(registry.tasks.find((current) => current.id === "t")?.dependsOn).toEqual(["A", "B"]);
+    registry = hqRegistryUpsertTask(registry, { ...task, title: "T2", dependsOn: ["A"] });
+    expect(registry.tasks.filter((current) => current.id === "t")).toHaveLength(1);
+    expect(registry.tasks.find((current) => current.id === "t")?.dependsOn).toEqual(["A"]);
+    expect(registry.tasks.find((current) => current.id === "t")?.title).toBe("T2");
+  });
+});
+
+describe("HqMessageKind activity/result literals (Step 2)", () => {
+  it("decodes the two new kinds and keeps the old ones", () => {
+    for (const kind of ["text", "system", "task", "mention", "activity", "result"] as const) {
+      expect(decodeMessageKind(kind)).toBe(kind);
+    }
+    expect(() => decodeUnknownMessageKind("nonsense")).toThrow();
+  });
+
+  it("decodes a room row written with the new activity kind", () => {
+    const registry = decodeRegistry({
+      ...baseRegistry,
+      messages: [
+        { id: "a", roomId: "room-1", authorKey: "user", kind: "activity", body: "x", createdAt: 1 },
+        { id: "r", roomId: "room-1", authorKey: "user", kind: "result", body: "y", createdAt: 2 },
+      ],
+    });
+    expect(registry.messages?.map((message) => message.kind)).toEqual(["activity", "result"]);
+  });
+});
+
+describe("HqRegistry moderator config (Step 2)", () => {
+  it("round-trips moderator model/promptProfile and decodes a bare agentKey moderator", () => {
+    const configured = decodeRegistry({
+      ...baseRegistry,
+      moderator: { agentKey: "dsh", model: "m1", promptProfile: "p1" },
+    });
+    expect(configured.moderator).toEqual({ agentKey: "dsh", model: "m1", promptProfile: "p1" });
+    const encoded = encodeRegistry(configured);
+    expect(decodeRegistry(encoded).moderator).toEqual(configured.moderator);
+
+    const bare = decodeRegistry({ ...baseRegistry, moderator: { agentKey: "dsh" } });
+    expect(bare.moderator).toEqual({ agentKey: "dsh" });
+    expect(bare.moderator?.model).toBeUndefined();
+    expect(bare.moderator?.promptProfile).toBeUndefined();
+  });
+});
+
+describe("HqAgentSetting capabilityTags and seatThreadId default (Step 2)", () => {
+  it("leaves capabilityTags absent when the user set none, and round-trips edited tags", () => {
+    const bare = decodeAgent(agent("claude"));
+    expect(bare.capabilityTags).toBeUndefined();
+    const tagged = decodeAgent({
+      ...agent("claude"),
+      capabilityTags: ["code", "review"],
+    });
+    expect(tagged.capabilityTags).toEqual(["code", "review"]);
+    const encoded = encodeAgent(tagged);
+    expect(decodeAgent(encoded)).toEqual(tagged);
+  });
+
+  it("keeps an old row's seatThreadId and defaults a missing one to the unprovisioned sentinel", () => {
+    const kept = decodeRegistry({ ...baseRegistry, agents: [agent("claude")] });
+    expect(kept.agents[0]?.seatThreadId).toBe("thread-claude");
+
+    const provisioned = decodeRegistry({
+      ...baseRegistry,
+      agents: [{ key: "byo", name: "BYO", shortName: "B", model: "m", color: "#000000" }],
+    });
+    expect(provisioned.agents[0]?.seatThreadId).toBe(HQ_UNPROVISIONED_SEAT_THREAD_ID);
+    // The sentinel is a real ThreadId value, so encoding it round-trips without a seat present.
+    const encoded = encodeRegistry(provisioned);
+    expect(decodeRegistry(encoded).agents[0]?.seatThreadId).toBe(HQ_UNPROVISIONED_SEAT_THREAD_ID);
+  });
+});
+
+describe("HQ_TASK_TRANSITIONS verbatim and the task state machine (Step 2)", () => {
+  const ALL_STATUSES = [
+    "proposed",
+    "approved",
+    "running",
+    "waiting_approval",
+    "blocked",
+    "done",
+    "failed",
+    "cancelled",
+  ] as const;
+
+  it("keeps the transition table verbatim: terminal states have no outgoing edges", () => {
+    expect(HQ_TASK_TRANSITIONS).toEqual({
+      proposed: ["approved", "cancelled"],
+      approved: ["running", "cancelled"],
+      running: ["waiting_approval", "blocked", "done", "failed", "cancelled"],
+      waiting_approval: ["running", "blocked", "cancelled"],
+      blocked: ["running", "failed", "cancelled"],
+      done: [],
+      failed: [],
+      cancelled: [],
+    });
+  });
+
+  const taskAt = (status: (typeof ALL_STATUSES)[number]) =>
+    decodeTask({
+      id: "t",
+      title: "T",
+      roomId: "room-1",
+      status,
+      providerRef: "prov",
+      resultRef: "res",
+    });
+
+  it("allows every legal edge in the table", () => {
+    for (const from of ALL_STATUSES) {
+      for (const to of HQ_TASK_TRANSITIONS[from]) {
+        const registry = hqRegistryUpsertTask(decodeRegistry(baseRegistry), taskAt(from));
+        const moved = hqRegistrySetTaskStatus(registry, "t", to);
+        expect(moved.tasks.find((task) => task.id === "t")?.status).toBe(to);
+      }
+    }
+  });
+
+  it("rejects every edge absent from the table, including all terminal out-edges", () => {
+    for (const from of ALL_STATUSES) {
+      for (const to of ALL_STATUSES) {
+        if (HQ_TASK_TRANSITIONS[from].includes(to)) continue;
+        const registry = hqRegistryUpsertTask(decodeRegistry(baseRegistry), taskAt(from));
+        expect(hqRegistrySetTaskStatus(registry, "t", to)).toBe(registry);
+      }
+    }
+  });
+
+  it("refuses to enter running without a providerRef, existing or passed", () => {
+    const bare = decodeTask({
+      id: "t",
+      title: "T",
+      roomId: "room-1",
+      status: "approved",
+    });
+    const registry = hqRegistryUpsertTask(decodeRegistry(baseRegistry), bare);
+    expect(hqRegistrySetTaskStatus(registry, "t", "running")).toBe(registry);
+    const dispatched = hqRegistrySetTaskStatus(registry, "t", "running", {
+      providerRef: "prov",
+      at: 1,
+    });
+    expect(dispatched.tasks.find((task) => task.id === "t")?.status).toBe("running");
+  });
+});
+
+describe("lifted internal-bus helper hqRegistryAppendInternalMessage (Step 2)", () => {
+  const context = (id: string, agentKey: string): HqContextSetting => ({
+    id,
+    agentKey,
+    threadId: `thread-${id}` as HqContextSetting["threadId"],
+    status: "idle",
+  });
+  const message = (over: Partial<HqInternalMessageSetting> = {}): HqInternalMessageSetting => ({
+    id: "im",
+    agentKey: "claude",
+    fromContextId: "c1",
+    kind: "message",
+    body: "hi",
+    ts: 1,
+    ...over,
+  });
+  const withContexts = () =>
+    decodeRegistry({
+      ...baseRegistry,
+      contexts: [context("c1", "claude"), context("c2", "claude"), context("c3", "codex")],
+    });
+
+  it("appends same-identity directed and broadcast traffic", () => {
+    let registry = hqRegistryAppendInternalMessage(
+      withContexts(),
+      message({ id: "im1", toContextId: "c2" }),
+    );
+    expect(registry.internalMessages).toHaveLength(1);
+    registry = hqRegistryAppendInternalMessage(registry, message({ id: "im2" }));
+    expect(registry.internalMessages.map((entry) => entry.id)).toEqual(["im1", "im2"]);
+  });
+
+  it("drops traffic that crosses identities or names a missing endpoint", () => {
+    const base = hqRegistryAppendInternalMessage(withContexts(), message({ id: "im1" }));
+    // Recipient belongs to another identity.
+    expect(hqRegistryAppendInternalMessage(base, message({ id: "x", toContextId: "c3" }))).toBe(
+      base,
+    );
+    // Sender context belongs to another identity than the message owner.
+    expect(hqRegistryAppendInternalMessage(base, message({ id: "x", agentKey: "codex" }))).toBe(
+      base,
+    );
+    // Sender context does not exist.
+    expect(hqRegistryAppendInternalMessage(base, message({ id: "x", fromContextId: "nope" }))).toBe(
+      base,
+    );
+    // Recipient context does not exist.
+    expect(hqRegistryAppendInternalMessage(base, message({ id: "x", toContextId: "nope" }))).toBe(
+      base,
+    );
   });
 });

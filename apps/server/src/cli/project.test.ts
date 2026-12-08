@@ -6,6 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -49,7 +50,12 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 
-const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
+const layerCliRuntime = Layer.mergeAll(
+  NodeServices.layer,
+  NodeCrypto.layer,
+  NetService.layer,
+  ThreadCommandExecutor.layer,
+);
 const runCli = (args: ReadonlyArray<string>) =>
   Command.runWith(cli, { version: "0.0.0" })(args).pipe(Effect.provide(layerCliRuntime));
 
@@ -107,7 +113,9 @@ const withProjectService = <A, E>(
         ),
       ),
       Layer.provideMerge(SqlitePersistence.layerConfig),
-      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Layer.provideMerge(
+        Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, ThreadCommandExecutor.layer),
+      ),
       Layer.provide(ServerConfig.layer(config)),
       Layer.provide(Layer.succeed(References.MinimumLogLevel, config.logLevel)),
     );
@@ -134,7 +142,11 @@ it.effect("adds, renames, and removes projects through the V2 project CLI domain
 
     yield* runCli(["project", "remove", added?.id ?? "", "--base-dir", baseDir]);
     assert.deepEqual((yield* readProjects(baseDir)).projects, []);
-  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, ThreadCommandExecutor.layer),
+    ),
+  ),
 );
 
 it.effect.each(["snapshot", "mutation"] as const)(
@@ -267,7 +279,12 @@ it.effect.each([
         })),
         [{ id: project.id, title: expectedTitle ?? project.title, archivedAt: null }],
       );
-    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)), Effect.scoped),
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, ThreadCommandExecutor.layer),
+      ),
+      Effect.scoped,
+    ),
 );
 
 const makeThreadPersistenceLayer = Effect.fn("ProjectCliTest.makeThreadPersistenceLayer")(
@@ -279,7 +296,9 @@ const makeThreadPersistenceLayer = Effect.fn("ProjectCliTest.makeThreadPersisten
       EventStore.layer,
     ).pipe(
       Layer.provideMerge(SqlitePersistence.layerConfig),
-      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Layer.provideMerge(
+        Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, ThreadCommandExecutor.layer),
+      ),
       Layer.provide(ServerConfig.layer(config)),
       Layer.provide(Layer.succeed(References.MinimumLogLevel, config.logLevel)),
     );
@@ -353,7 +372,7 @@ const readNativeThreadState = Effect.fn("ProjectCliTest.readNativeThreadState")(
   }).pipe(Effect.provide(layer));
 });
 
-it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
+it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, ThreadCommandExecutor.layer))(
   "project deletion with native V2 threads",
   (it) => {
     it.effect.each([
@@ -450,7 +469,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   },
 );
 
-it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
+it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, ThreadCommandExecutor.layer))(
   "project lookup with unavailable workspaces",
   (it) => {
     it.effect.each([

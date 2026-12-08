@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { TRIAGE_PROMPT_FILE_NAME } from "@t3tools/contracts";
 import * as NetService from "@t3tools/shared/Net";
@@ -69,7 +70,13 @@ it.live("a failed agent launch points at the prompt it could not run", () =>
     assert.include(output, "set CODEX_HOME to a folder on another drive");
   }).pipe(
     Effect.provide(
-      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer, TestConsole.layer),
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        TestConsole.layer,
+        ThreadCommandExecutor.layer,
+      ),
     ),
   ),
 );

@@ -144,14 +144,38 @@ const makeLayer = (registry: HqRegistry, callerThread: ThreadId) => {
 };
 
 // Server-side services the HQ handlers resolve: the projection store behind the read
-// fallback, the crypto for ids, and the state directory the room-log archive writes to.
+// fallback and presence queries, the crypto for ids, and the state directory the room-log
+// archive writes to. The provider-session tables mirror migrations 055_OrchestrationV2 +
+// OrchestrationV2/ProviderSessionBindings (+ Foundation driver/instance columns).
+const presenceTables = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE orchestration_v2_projection_provider_sessions (
+      provider_session_id TEXT PRIMARY KEY,
+      thread_id TEXT,
+      provider TEXT NOT NULL,
+      status TEXT NOT NULL,
+      model TEXT,
+      updated_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      driver TEXT,
+      provider_instance_id TEXT
+    )`;
+    yield* sql`CREATE TABLE orchestration_v2_projection_provider_session_bindings (
+      provider_session_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      PRIMARY KEY (provider_session_id, thread_id)
+    )`;
+  }),
+);
+
 const serverLayer = Layer.mergeAll(
-  NodeSqliteClient.layer({ filename: ":memory:" }),
   NodeCrypto.layer,
   ServerConfig.layerTest(process.cwd(), { prefix: "t3-hq-log-" }).pipe(
     Layer.provide(NodeServices.layer),
   ),
-);
+  presenceTables,
+).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })));
 
 /**
  * Build the HQ toolkit once per test so every call shares one settings mock, one

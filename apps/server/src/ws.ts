@@ -56,6 +56,7 @@ import {
   OrchestrationV2SearchThreadError,
   OrchestrationGetTurnDiffError,
   ORCHESTRATION_V2_WS_METHODS,
+  HQ_REGISTRY_WS_METHODS,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
@@ -259,6 +260,11 @@ import { pullRequestSyncKey } from "./pullRequest/pullRequestSyncKey.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as HqClaudeMem from "./mcp/toolkits/hq/ClaudeMemClient.ts";
 import { hqMemoryBadgesRead, hqThreadMemoryRead } from "./mcp/toolkits/hq/threadMemory.ts";
+import {
+  commitWholeRegistry,
+  markHqRegistryRead,
+  submitHqRegistryIntent,
+} from "./mcp/toolkits/hq/registryIntents.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as SourceControlDiscovery from "./sourceControl/SourceControlDiscovery.ts";
 import * as OtlpEndpointCheck from "./observability/OtlpEndpointCheck.ts";
@@ -2719,9 +2725,17 @@ export const layerWsRpc = (
                 )
               : undefined;
             const nextPatch = { ...patch, ...(deviceHosts ? { deviceHosts } : {}) };
+            // Step 4 R11: a whole-registry commit is funneled through the single locked write path
+            // with a version-skew guard. Once the intent path is live (revision > 0) a snapshot that
+            // read an older revision is rejected, so a stale commit cannot clobber concurrent intent
+            // writes. The remaining patch fields still go through the normal settings write.
+            const { hqRegistry: incomingRegistry, ...restPatch } = nextPatch;
+            if (incomingRegistry !== undefined) {
+              yield* commitWholeRegistry(incomingRegistry);
+            }
             const settings = yield* providerInstanceMutation === undefined
-              ? serverSettings.updateSettings(nextPatch)
-              : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
+              ? serverSettings.updateSettings(restPatch)
+              : serverSettings.updateProviderInstance(providerInstanceMutation, restPatch);
             return ServerSettings.redactServerSettingsForClient(settings, settingsClient);
           }),
         [WS_METHODS.serverDiscoverSourceControl]: (_input) => sourceControlDiscovery.discover,
@@ -3064,6 +3078,8 @@ export const layerWsRpc = (
           agentSessionImporter.importRecentAgentThreads(input),
         [WS_METHODS.hqMemoryBadges]: (input) => hqMemoryBadgesRead(sql, claudeMem, input),
         [WS_METHODS.hqThreadMemory]: (input) => hqThreadMemoryRead(sql, claudeMem, input),
+        [HQ_REGISTRY_WS_METHODS.submitIntent]: (intent) => submitHqRegistryIntent(intent),
+        [HQ_REGISTRY_WS_METHODS.markRead]: (input) => markHqRegistryRead(input),
         [WS_METHODS.assetsCreateUrl]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
@@ -3683,6 +3699,9 @@ export const layer = Layer.unwrap(
           );
           return httpEffect;
         }).pipe(
+          // R1: per-connection build — never add ThreadCommandExecutor.layer here (a second make
+          // would split the hq-registry KeyedLock and drop registry rows). Its one instance
+          // comes from server.ts. See mcp/toolkits/hq/crossEntryLock.test.ts.
           Effect.provide(
             layerWsRpc(
               session,

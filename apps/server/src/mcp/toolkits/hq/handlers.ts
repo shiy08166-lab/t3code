@@ -10,7 +10,6 @@ import {
   hqRoomOfflineMemberKeys,
   hqRoomRole,
   hqUnreadCount,
-  OrchestratorMcpFailure,
   type HqMessageSetting,
   type HqRegistry,
   type HqRoomRole,
@@ -21,22 +20,20 @@ import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { ThreadId } from "@t3tools/contracts";
-import * as ServerConfig from "../../../config.ts";
-import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { unavailable } from "../../threadAccess.ts";
-import { archiveBeyondCap } from "./messageArchive.ts";
 import { ClaudeMemClient } from "./ClaudeMemClient.ts";
 import { appendModeratorRecord, hqRoomCanPost, runModerator } from "./moderator.ts";
+import {
+  hqTaskAttemptCount,
+  invalidRequest,
+  persistRegistryChange,
+  readRegistry,
+  settingsError,
+} from "./registryWrite.ts";
 import { bridgeOf, readThreadMemory, threadMemoryBadges } from "./threadMemory.ts";
 import { HqToolkit } from "./tools.ts";
-
-const settingsError = (): OrchestratorMcpFailure => unavailable();
-
-const invalidRequest = (message: string): OrchestratorMcpFailure =>
-  new OrchestratorMcpFailure({ code: "invalid_request", message });
 
 /** Posts one contact may write in a room within the flood window before the moderator mutes it. */
 const HQ_FLOOD_ROWS_PER_WINDOW = 6;
@@ -44,12 +41,24 @@ const HQ_FLOOD_WINDOW_MS = 60_000;
 const HQ_READ_DEFAULT_LIMIT = 100;
 const HQ_READ_MAX_LIMIT = 500;
 
-/**
- * Contacts online right now. The server has no presence signal yet (the provider
- * thread "active" status is the candidate, unverified), so every contact counts as
- * offline: dispatch records say the message waits in the log, never that it was sent.
- */
-const onlineSeatKeys = (): ReadonlySet<string> => new Set();
+/** Online while a provider session stays bound: attached binds, updated keeps (jitter never
+ * changes presence), detached removes. Feeds offline hints and dispatch targets only; the
+ * watchdog keys off run events, never presence (KD8). */
+export const onlineSeatKeys = Effect.fn("onlineSeatKeys")(function* (registry: HqRegistry) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql`
+    SELECT DISTINCT bindings.thread_id AS "threadId"
+    FROM orchestration_v2_projection_provider_session_bindings AS bindings
+    INNER JOIN orchestration_v2_projection_provider_sessions AS sessions
+      ON sessions.provider_session_id = bindings.provider_session_id
+  `.pipe(Effect.mapError(() => settingsError()));
+  const onlineThreads = new Set(rows.map((row) => String(row.threadId)));
+  return new Set(
+    registry.agents
+      .filter((agent) => onlineThreads.has(String(agent.seatThreadId)))
+      .map((agent) => agent.key),
+  );
+});
 
 const callerSeatThreadId = Effect.gen(function* () {
   const scope = yield* McpInvocationContext.McpInvocationContext;
@@ -63,47 +72,6 @@ const findCallerSeat = (registry: HqRegistry, seatThreadId: ThreadId | null) =>
   seatThreadId === null
     ? undefined
     : registry.agents.find((agent) => sameThread(agent.seatThreadId, seatThreadId));
-
-/**
- * Every HQ write reads, mutates and persists the whole registry. They must serialize against
- * EACH OTHER (not just per seat), or two seats posting concurrently both read the same snapshot
- * and the last write drops the earlier post. One shared lock key makes the read-modify-write atomic.
- */
-const HQ_REGISTRY_LOCK = "hq-registry" as ThreadId;
-
-type ServerSettingsService = typeof Settings.ServerSettingsService.Service;
-
-const readRegistry = (settings: ServerSettingsService) =>
-  settings.getSettings.pipe(
-    Effect.map((stored) => stored.hqRegistry),
-    Effect.catchTags({ ServerSettingsError: () => Effect.fail(settingsError()) }),
-  );
-
-/**
- * Persist a registry change together with new room-log rows in one settings patch:
- * the rows are appended, whatever runs past the per-room cap is archived to disk
- * first, then the registry is written. Rows the registry refuses are dropped; the
- * returned registry is what was persisted.
- */
-const persistRegistryChange = Effect.fn("HqToolkit.persistRegistryChange")(function* (
-  settings: ServerSettingsService,
-  registry: HqRegistry,
-  roomId: string,
-  rows: ReadonlyArray<HqMessageSetting>,
-) {
-  let updated = registry;
-  for (const row of rows) updated = hqRegistryAppendMessage(updated, row);
-  const config = yield* ServerConfig.ServerConfig;
-  updated = yield* archiveBeyondCap(updated, { stateDir: config.stateDir, roomId }).pipe(
-    Effect.mapError(() =>
-      invalidRequest("archiving HQ room messages failed; nothing was recorded"),
-    ),
-  );
-  yield* settings
-    .updateSettings({ hqRegistry: updated })
-    .pipe(Effect.catchTags({ ServerSettingsError: () => Effect.fail(settingsError()) }));
-  return updated;
-});
 
 /** Whether a contact may read a room: any role in a group, the contact of a direct room. */
 const hqRoomCanRead = (room: HqRoomSetting, agentKey: string): boolean =>
@@ -211,7 +179,7 @@ export const layer = McpToolAccess.toLayer(HqToolkit, {
         )
         .sort((left, right) => left.createdAt - right.createdAt)
         .slice(-cap);
-      const onlineKeys = onlineSeatKeys();
+      const onlineKeys = yield* onlineSeatKeys(registry);
       const roomState = inScope.map((room) => {
         const lastReadId = registry.readMarks?.[room.id];
         return {
@@ -289,129 +257,149 @@ export const layer = McpToolAccess.toLayer(HqToolkit, {
         if (seatThreadId === null) {
           return yield* invalidRequest("caller thread is not an HQ seat");
         }
-        const settings = yield* Settings.ServerSettingsService;
-        const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
         const random = yield* SecureRandom.SecureRandom;
-        const request = Effect.gen(function* () {
-          // The turn may have ended, or the thread's modes changed, while this waited for the lock.
-          yield* check;
-          const registry = yield* readRegistry(settings);
-          const caller = findCallerSeat(registry, seatThreadId);
-          if (caller === undefined) {
-            return yield* invalidRequest("caller thread is not an HQ seat");
-          }
-          const room = registry.rooms.find((candidate) => candidate.id === roomId);
-          if (room === undefined) {
-            return yield* invalidRequest(`room ${roomId} is not an HQ room`);
-          }
-          if (caller.admission === "pending") {
-            return yield* invalidRequest(
-              "your seat's admission is pending; wait for the user to admit it before posting",
-            );
-          }
-          if (!hqRoomCanPost(room, caller.key)) {
-            return yield* invalidRequest(
-              `${caller.key} is not a member of ${room.name}; request membership with t3_hq_membership_request`,
-            );
-          }
-          const now = yield* Clock.currentTimeMillis;
-          if (hqRoomMutedAgentKeys(registry.messages, room.id, now).has(caller.key)) {
-            return yield* invalidRequest(
-              `${caller.name} is muted in ${room.name} for up to 10 minutes`,
-            );
-          }
-          const log = hqMessagesForRoom(registry.messages, room.id);
-          // Idempotent re-post: the same clientRef resolves to the same row id.
-          const id =
-            clientRef === undefined
-              ? `msg-${yield* random.uuidV4()}`
-              : `msg-${room.id}-${caller.key}-${clientRef}`;
-          if (log.some((row) => row.id === id)) {
-            return {
-              accepted: true,
-              agentKey: caller.key,
-              roomId: room.id,
-              messageId: id,
-              duplicate: true,
-            } as const;
-          }
-          const recent = log.filter(
-            (row) =>
-              row.authorKey === caller.key &&
-              (row.kind === "text" || row.kind === "mention") &&
-              row.createdAt > now - HQ_FLOOD_WINDOW_MS &&
-              row.createdAt <= now,
-          ).length;
-          if (recent >= HQ_FLOOD_ROWS_PER_WINDOW) {
-            // Flood: the moderator mutes the seat in the log instead of recording the post.
-            const muted = yield* persistRegistryChange(
-              settings,
-              appendModeratorRecord(registry, room, hqRoomModeratorKey(registry, room), {
-                id: `mute-${yield* random.uuidV4()}`,
-                roomId: room.id,
-                kind: "system",
-                body: `Muted ${caller.name} in ${room.name} for 10 minutes: more than ${HQ_FLOOD_ROWS_PER_WINDOW} posts in ${HQ_FLOOD_WINDOW_MS / 1000} seconds.`,
-                mentions: [],
-                createdAt: now,
-                delivery: "sent",
-                attention: false,
-                action: "mute",
-                targetKey: caller.key,
-              }),
-              room.id,
-              [],
-            );
-            if (
-              !muted.messages?.some(
-                (row) =>
-                  row.action === "mute" && row.targetKey === caller.key && row.createdAt === now,
-              )
-            ) {
+        return yield* persistRegistryChange((registry) =>
+          Effect.gen(function* () {
+            // The turn may have ended, or the thread's modes changed, while this waited for the lock.
+            yield* check;
+            const caller = findCallerSeat(registry, seatThreadId);
+            if (caller === undefined) {
+              return yield* invalidRequest("caller thread is not an HQ seat");
+            }
+            const room = registry.rooms.find((candidate) => candidate.id === roomId);
+            if (room === undefined) {
+              return yield* invalidRequest(`room ${roomId} is not an HQ room`);
+            }
+            if (caller.admission === "pending") {
               return yield* invalidRequest(
-                `${caller.name} is posting too fast in ${room.name}; slow down before posting again`,
+                "your seat's admission is pending; wait for the user to admit it before posting",
               );
             }
-            return yield* invalidRequest(
-              `${caller.name} posted more than ${HQ_FLOOD_ROWS_PER_WINDOW} messages in ${HQ_FLOOD_WINDOW_MS / 1000} seconds; the moderator muted it in ${room.name} for 10 minutes`,
-            );
-          }
-          const kind: "text" | "mention" =
-            mentions !== undefined && mentions.length > 0 ? "mention" : "text";
-          const row: HqMessageSetting = {
-            id,
-            roomId: room.id,
-            authorKey: caller.key,
-            authorThreadId: String(seatThreadId),
-            kind,
-            body,
-            ...(replyToId === undefined ? {} : { replyToId }),
-            mentions: [
-              ...new Set((mentions ?? []).map((key) => key.trim()).filter((key) => key.length > 0)),
-            ],
-            createdAt: now,
-            delivery: "sent",
-            attention: false,
-          };
-          const updated = yield* persistRegistryChange(settings, registry, room.id, [row]);
-          if (!updated.messages?.some((stored) => stored.id === id)) {
-            return {
-              accepted: false,
-              agentKey: caller.key,
+            if (!hqRoomCanPost(room, caller.key)) {
+              return yield* invalidRequest(
+                `${caller.key} is not a member of ${room.name}; request membership with t3_hq_membership_request`,
+              );
+            }
+            const now = yield* Clock.currentTimeMillis;
+            if (hqRoomMutedAgentKeys(registry.messages, room.id, now).has(caller.key)) {
+              return yield* invalidRequest(
+                `${caller.name} is muted in ${room.name} for up to 10 minutes`,
+              );
+            }
+            const log = hqMessagesForRoom(registry.messages, room.id);
+            // Idempotent re-post: the same clientRef resolves to the same row id.
+            const id =
+              clientRef === undefined
+                ? `msg-${yield* random.uuidV4()}`
+                : `msg-${room.id}-${caller.key}-${clientRef}`;
+            if (log.some((row) => row.id === id)) {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: true,
+                    agentKey: caller.key,
+                    roomId: room.id,
+                    messageId: id,
+                    duplicate: true,
+                  } as const),
+              };
+            }
+            const recent = log.filter(
+              (row) =>
+                row.authorKey === caller.key &&
+                (row.kind === "text" || row.kind === "mention") &&
+                row.createdAt > now - HQ_FLOOD_WINDOW_MS &&
+                row.createdAt <= now,
+            ).length;
+            if (recent >= HQ_FLOOD_ROWS_PER_WINDOW) {
+              // Flood: the moderator mutes the seat in the log instead of recording the post.
+              const mutedRegistry = appendModeratorRecord(
+                registry,
+                room,
+                hqRoomModeratorKey(registry, room),
+                {
+                  id: `mute-${yield* random.uuidV4()}`,
+                  roomId: room.id,
+                  kind: "system",
+                  body: `Muted ${caller.name} in ${room.name} for 10 minutes: more than ${HQ_FLOOD_ROWS_PER_WINDOW} posts in ${HQ_FLOOD_WINDOW_MS / 1000} seconds.`,
+                  mentions: [],
+                  createdAt: now,
+                  delivery: "sent",
+                  attention: false,
+                  action: "mute",
+                  targetKey: caller.key,
+                },
+              );
+              return {
+                persist: true,
+                registry: mutedRegistry,
+                roomId: room.id,
+                rows: [],
+                finish: (muted) =>
+                  muted.messages?.some(
+                    (row) =>
+                      row.action === "mute" &&
+                      row.targetKey === caller.key &&
+                      row.createdAt === now,
+                  )
+                    ? invalidRequest(
+                        `${caller.name} posted more than ${HQ_FLOOD_ROWS_PER_WINDOW} messages in ${HQ_FLOOD_WINDOW_MS / 1000} seconds; the moderator muted it in ${room.name} for 10 minutes`,
+                      )
+                    : invalidRequest(
+                        `${caller.name} is posting too fast in ${room.name}; slow down before posting again`,
+                      ),
+              };
+            }
+            const kind: "text" | "mention" =
+              mentions !== undefined && mentions.length > 0 ? "mention" : "text";
+            const row: HqMessageSetting = {
+              id,
               roomId: room.id,
-              reason: "message was not recorded",
-            } as const;
-          }
-          return {
-            accepted: true,
-            agentKey: caller.key,
-            roomId: room.id,
-            messageId: id,
-            kind,
-            createdAt: now,
-            duplicate: false,
-          } as const;
-        });
-        return yield* executor.withLock(HQ_REGISTRY_LOCK, request);
+              authorKey: caller.key,
+              authorThreadId: String(seatThreadId),
+              kind,
+              body,
+              ...(replyToId === undefined ? {} : { replyToId }),
+              mentions: [
+                ...new Set(
+                  (mentions ?? []).map((key) => key.trim()).filter((key) => key.length > 0),
+                ),
+              ],
+              createdAt: now,
+              delivery: "sent",
+              attention: false,
+            };
+            return {
+              persist: true,
+              registry,
+              roomId: room.id,
+              rows: [row],
+              finish: (updated) =>
+                Effect.succeed(
+                  updated.messages?.some((stored) => stored.id === id)
+                    ? ({
+                        accepted: true,
+                        agentKey: caller.key,
+                        roomId: room.id,
+                        messageId: id,
+                        kind,
+                        createdAt: now,
+                        duplicate: false,
+                      } as const)
+                    : ({
+                        accepted: false,
+                        agentKey: caller.key,
+                        roomId: room.id,
+                        reason: "message was not recorded",
+                      } as const),
+                ),
+            };
+          }),
+        );
       }),
     // A seat may run on a linked machine (HqAgentSetting.environmentId) and still speak here.
     { linkedCallers: "allowed" },
@@ -526,91 +514,128 @@ export const layer = McpToolAccess.toLayer(HqToolkit, {
         if (seatThreadId === null) {
           return yield* invalidRequest("caller thread is not an HQ seat");
         }
-        const settings = yield* Settings.ServerSettingsService;
-        const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
         const random = yield* SecureRandom.SecureRandom;
-        const request = Effect.gen(function* () {
-          // The turn may have ended, or the thread's modes changed, while this waited for the lock.
-          yield* check;
-          const registry = yield* readRegistry(settings);
-          const caller = findCallerSeat(registry, seatThreadId);
-          if (caller === undefined) {
-            return { accepted: false, reason: "caller thread is not an HQ seat" } as const;
-          }
-          const room = registry.rooms.find((candidate) => candidate.id === roomId);
-          if (room === undefined || room.kind !== "group") {
-            return {
-              accepted: false,
-              agentKey: caller.key,
-              reason: "room is not an HQ group room",
-            } as const;
-          }
-          if (room.memberKeys.includes(caller.key)) {
-            return {
-              accepted: false,
-              agentKey: caller.key,
+        return yield* persistRegistryChange((registry) =>
+          Effect.gen(function* () {
+            // The turn may have ended, or the thread's modes changed, while this waited for the lock.
+            yield* check;
+            const caller = findCallerSeat(registry, seatThreadId);
+            if (caller === undefined) {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: false,
+                    reason: "caller thread is not an HQ seat",
+                  } as const),
+              };
+            }
+            const room = registry.rooms.find((candidate) => candidate.id === roomId);
+            if (room === undefined || room.kind !== "group") {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: false,
+                    agentKey: caller.key,
+                    reason: "room is not an HQ group room",
+                  } as const),
+              };
+            }
+            if (room.memberKeys.includes(caller.key)) {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: false,
+                    agentKey: caller.key,
+                    roomId: room.id,
+                    reason: "already a member of this room",
+                  } as const),
+              };
+            }
+            const waiting = registry.membershipRequests.filter(
+              (candidate) =>
+                candidate.state === "pending" &&
+                candidate.roomId === room.id &&
+                candidate.agentKey === caller.key,
+            ).length;
+            if (waiting > 0) {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: false,
+                    agentKey: caller.key,
+                    roomId: room.id,
+                    reason: "a pending request for this room already exists",
+                    pendingCount: waiting,
+                  } as const),
+              };
+            }
+            const requestId = yield* random.uuidV4();
+            const now = yield* Clock.currentTimeMillis;
+            const updated = hqRegistryRequestRoomMembership(registry, {
+              id: requestId,
               roomId: room.id,
-              reason: "already a member of this room",
-            } as const;
-          }
-          const waiting = registry.membershipRequests.filter(
-            (candidate) =>
-              candidate.state === "pending" &&
-              candidate.roomId === room.id &&
-              candidate.agentKey === caller.key,
-          ).length;
-          if (waiting > 0) {
-            return {
-              accepted: false,
               agentKey: caller.key,
-              roomId: room.id,
-              reason: "a pending request for this room already exists",
-              pendingCount: waiting,
-            } as const;
-          }
-          const requestId = yield* random.uuidV4();
-          const now = yield* Clock.currentTimeMillis;
-          const updated = hqRegistryRequestRoomMembership(registry, {
-            id: requestId,
-            roomId: room.id,
-            agentKey: caller.key,
-            requestedBy: caller.key,
-            state: "pending",
-            ts: now,
-          });
-          if (updated === registry) {
+              requestedBy: caller.key,
+              state: "pending",
+              ts: now,
+            });
+            if (updated === registry) {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: false,
+                    agentKey: caller.key,
+                    roomId: room.id,
+                    reason: "membership request was not recorded",
+                  } as const),
+              };
+            }
+            // The join policy may admit the seat without the user; otherwise the request stays pending.
+            const moderated = runModerator(
+              updated,
+              { roomId: room.id, event: "membership-requested", requestId, agentKey: caller.key },
+              now,
+              { recordId: `mod-${yield* random.uuidV4()}` },
+            );
+            const autoApproved = moderated.records.length > 0;
             return {
-              accepted: false,
-              agentKey: caller.key,
+              persist: true,
+              registry: moderated.registry,
               roomId: room.id,
-              reason: "membership request was not recorded",
-            } as const;
-          }
-          // The join policy may admit the seat without the user; otherwise the request stays pending.
-          const moderated = runModerator(
-            updated,
-            { roomId: room.id, event: "membership-requested", requestId, agentKey: caller.key },
-            now,
-            { recordId: `mod-${yield* random.uuidV4()}` },
-          );
-          const final = yield* persistRegistryChange(
-            settings,
-            moderated.registry,
-            room.id,
-            moderated.records,
-          );
-          const autoApproved = moderated.records.length > 0;
-          return {
-            accepted: true,
-            agentKey: caller.key,
-            roomId: room.id,
-            pendingCount: final.membershipRequests.filter(
-              (candidate) => candidate.state === "pending",
-            ).length,
-            ...(autoApproved ? { autoApproved: true } : {}),
-          } as const;
-        });
-        return yield* executor.withLock(HQ_REGISTRY_LOCK, request);
+              rows: moderated.records,
+              finish: (final) =>
+                Effect.succeed({
+                  accepted: true,
+                  agentKey: caller.key,
+                  roomId: room.id,
+                  pendingCount: final.membershipRequests.filter(
+                    (candidate) => candidate.state === "pending",
+                  ).length,
+                  ...(autoApproved ? { autoApproved: true } : {}),
+                } as const),
+            };
+          }),
+        );
       }),
     { linkedCallers: "allowed" },
   ),
@@ -621,87 +646,139 @@ export const layer = McpToolAccess.toLayer(HqToolkit, {
         if (seatThreadId === null) {
           return yield* invalidRequest("caller thread is not an HQ seat");
         }
-        const settings = yield* Settings.ServerSettingsService;
-        const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
         const random = yield* SecureRandom.SecureRandom;
-        const request = Effect.gen(function* () {
-          // The turn may have ended, or the thread's modes changed, while this waited for the lock.
-          yield* check;
-          const registry = yield* readRegistry(settings);
-          const caller = findCallerSeat(registry, seatThreadId);
-          if (caller === undefined) {
-            return { accepted: false, reason: "caller thread is not an HQ seat" } as const;
-          }
-          const task = registry.tasks.find((candidate) => candidate.id === taskId);
-          if (task === undefined) {
-            return { accepted: false, agentKey: caller.key, reason: "task not found" } as const;
-          }
-          if (task.agentKey !== caller.key) {
+        return yield* persistRegistryChange((registry) =>
+          Effect.gen(function* () {
+            // The turn may have ended, or the thread's modes changed, while this waited for the lock.
+            yield* check;
+            const caller = findCallerSeat(registry, seatThreadId);
+            if (caller === undefined) {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: false,
+                    reason: "caller thread is not an HQ seat",
+                  } as const),
+              };
+            }
+            const task = registry.tasks.find((candidate) => candidate.id === taskId);
+            if (task === undefined) {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: false,
+                    agentKey: caller.key,
+                    reason: "task not found",
+                  } as const),
+              };
+            }
+            if (task.agentKey !== caller.key) {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: false,
+                    agentKey: caller.key,
+                    taskId: task.id,
+                    reason: "only the owning seat may move its task",
+                  } as const),
+              };
+            }
+            const room = registry.rooms.find((candidate) => candidate.id === task.roomId);
+            if (room === undefined || !hqRoomCanDispatch(room, caller.key)) {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: false,
+                    agentKey: caller.key,
+                    taskId: task.id,
+                    reason: "observer seats cannot dispatch into this room",
+                  } as const),
+              };
+            }
+            const now = yield* Clock.currentTimeMillis;
+            const moved = hqRegistrySetTaskStatus(registry, task.id, status, {
+              ...(providerRef === undefined ? {} : { providerRef }),
+              ...(resultRef === undefined ? {} : { resultRef }),
+              at: now,
+            });
+            if (moved === registry) {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: false,
+                    agentKey: caller.key,
+                    taskId: task.id,
+                    reason: `cannot move task from ${task.status} to ${status}`,
+                  } as const),
+              };
+            }
+            // The task change is a system row in the room log, so the room remembers it.
+            const systemRow: HqMessageSetting = {
+              id: `task-${task.id}-${status}-${now}`,
+              roomId: room.id,
+              authorKey: "system",
+              kind: "system",
+              body: `Task ${task.title} moved from ${task.status} to ${status} by ${caller.name}.`,
+              mentions: [],
+              createdAt: now,
+              delivery: "sent",
+              attention: false,
+            };
+            const logged = hqRegistryAppendMessage(moved, systemRow);
+            // A failure is the moderator's business: retry first, escalate later. The attempt is
+            // this task's place in its retryOf chain (1 for a fresh task), not a hardcoded 1, so a
+            // retried task fails again at attempt 2 then 3 and the moderator escalates after two retries.
+            const moderated =
+              status === "failed"
+                ? runModerator(
+                    logged,
+                    {
+                      roomId: room.id,
+                      event: "task-failed",
+                      taskId: task.id,
+                      attempt: hqTaskAttemptCount(registry, task),
+                    },
+                    now,
+                    {
+                      recordId: `mod-${yield* random.uuidV4()}`,
+                    },
+                  )
+                : undefined;
             return {
-              accepted: false,
-              agentKey: caller.key,
-              taskId: task.id,
-              reason: "only the owning seat may move its task",
-            } as const;
-          }
-          const room = registry.rooms.find((candidate) => candidate.id === task.roomId);
-          if (room === undefined || !hqRoomCanDispatch(room, caller.key)) {
-            return {
-              accepted: false,
-              agentKey: caller.key,
-              taskId: task.id,
-              reason: "observer seats cannot dispatch into this room",
-            } as const;
-          }
-          const now = yield* Clock.currentTimeMillis;
-          const moved = hqRegistrySetTaskStatus(registry, task.id, status, {
-            ...(providerRef === undefined ? {} : { providerRef }),
-            ...(resultRef === undefined ? {} : { resultRef }),
-            at: now,
-          });
-          if (moved === registry) {
-            return {
-              accepted: false,
-              agentKey: caller.key,
-              taskId: task.id,
-              reason: `cannot move task from ${task.status} to ${status}`,
-            } as const;
-          }
-          // The task change is a system row in the room log, so the room remembers it.
-          const systemRow: HqMessageSetting = {
-            id: `task-${task.id}-${status}-${now}`,
-            roomId: room.id,
-            authorKey: "system",
-            kind: "system",
-            body: `Task ${task.title} moved from ${task.status} to ${status} by ${caller.name}.`,
-            mentions: [],
-            createdAt: now,
-            delivery: "sent",
-            attention: false,
-          };
-          const logged = hqRegistryAppendMessage(moved, systemRow);
-          // A failure is the moderator's business: retry first, escalate later.
-          // failed is terminal, so the completion just recorded is this task's only failure.
-          const moderated =
-            status === "failed"
-              ? runModerator(
-                  logged,
-                  { roomId: room.id, event: "task-failed", taskId: task.id, attempt: 1 },
-                  now,
-                  {
-                    recordId: `mod-${yield* random.uuidV4()}`,
-                  },
-                )
-              : undefined;
-          yield* persistRegistryChange(
-            settings,
-            moderated === undefined ? logged : moderated.registry,
-            room.id,
-            [],
-          );
-          return { accepted: true, agentKey: caller.key, taskId: task.id, status } as const;
-        });
-        return yield* executor.withLock(HQ_REGISTRY_LOCK, request);
+              persist: true,
+              registry: moderated === undefined ? logged : moderated.registry,
+              roomId: room.id,
+              rows: [],
+              finish: () =>
+                Effect.succeed({
+                  accepted: true,
+                  agentKey: caller.key,
+                  taskId: task.id,
+                  status,
+                } as const),
+            };
+          }),
+        );
       }),
     { linkedCallers: "allowed" },
   ),
@@ -712,43 +789,63 @@ export const layer = McpToolAccess.toLayer(HqToolkit, {
         if (seatThreadId === null) {
           return yield* invalidRequest("caller thread is not an HQ seat");
         }
-        const settings = yield* Settings.ServerSettingsService;
-        const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
         const random = yield* SecureRandom.SecureRandom;
-        const request = Effect.gen(function* () {
-          // The turn may have ended, or the thread's modes changed, while this waited for the lock.
-          yield* check;
-          const registry = yield* readRegistry(settings);
-          const caller = findCallerSeat(registry, seatThreadId);
-          if (caller === undefined) {
-            return { accepted: false, reason: "caller thread is not an HQ seat" } as const;
-          }
-          if (summary.trim().length === 0) {
+        return yield* persistRegistryChange((registry) =>
+          Effect.gen(function* () {
+            // The turn may have ended, or the thread's modes changed, while this waited for the lock.
+            yield* check;
+            const caller = findCallerSeat(registry, seatThreadId);
+            if (caller === undefined) {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: false,
+                    reason: "caller thread is not an HQ seat",
+                  } as const),
+              };
+            }
+            if (summary.trim().length === 0) {
+              return {
+                persist: false,
+                registry,
+                roomId: "",
+                rows: [],
+                finish: () =>
+                  Effect.succeed({
+                    accepted: false,
+                    agentKey: caller.key,
+                    reason: "observation summary must not be empty",
+                  } as const),
+              };
+            }
+            const observationId = yield* random.uuidV4();
+            const now = yield* Clock.currentTimeMillis;
+            // Observations are seat-scoped, not room-log rows: there is no room to archive against.
+            const updated = hqRegistryAppendObservation(registry, {
+              id: observationId,
+              threadId,
+              authorKey: caller.key,
+              summary,
+              ts: now,
+            });
             return {
-              accepted: false,
-              agentKey: caller.key,
-              reason: "observation summary must not be empty",
-            } as const;
-          }
-          const observationId = yield* random.uuidV4();
-          const now = yield* Clock.currentTimeMillis;
-          const updated = hqRegistryAppendObservation(registry, {
-            id: observationId,
-            threadId,
-            authorKey: caller.key,
-            summary,
-            ts: now,
-          });
-          yield* settings
-            .updateSettings({ hqRegistry: updated })
-            .pipe(Effect.catchTags({ ServerSettingsError: () => Effect.fail(settingsError()) }));
-          return {
-            accepted: true,
-            agentKey: caller.key,
-            observationId,
-          } as const;
-        });
-        return yield* executor.withLock(HQ_REGISTRY_LOCK, request);
+              persist: true,
+              registry: updated,
+              roomId: "",
+              rows: [],
+              finish: () =>
+                Effect.succeed({
+                  accepted: true,
+                  agentKey: caller.key,
+                  observationId,
+                } as const),
+            };
+          }),
+        );
       }),
     { linkedCallers: "allowed" },
   ),

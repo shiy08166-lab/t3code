@@ -1,4 +1,9 @@
-import { ORCHESTRATION_V2_WS_METHODS, WS_METHODS, type WsRpcGroup } from "@t3tools/contracts";
+import {
+  HQ_REGISTRY_WS_METHODS,
+  ORCHESTRATION_V2_WS_METHODS,
+  WS_METHODS,
+  type WsRpcGroup,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -187,6 +192,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.agentSessionsImport]: "workspace",
   [WS_METHODS.hqMemoryBadges]: "workspace",
   [WS_METHODS.hqThreadMemory]: "workspace",
+  [HQ_REGISTRY_WS_METHODS.submitIntent]: "hq",
+  [HQ_REGISTRY_WS_METHODS.markRead]: "hq",
   [WS_METHODS.assetsCreateUrl]: "workspace",
   [WS_METHODS.assetsPersistChatAttachments]: "orchestration",
   [WS_METHODS.attachmentsCreateUploadUrl]: "workspace",

@@ -7,6 +7,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import type { DesktopAppActivationRequest } from "@t3tools/contracts";
@@ -59,6 +60,7 @@ const runCli = (args: ReadonlyArray<string>, env: Record<string, string> = {}) =
         NodeServices.layer,
         NodeCrypto.layer,
         NetService.layer,
+        ThreadCommandExecutor.layer,
         ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
       ),
     ),

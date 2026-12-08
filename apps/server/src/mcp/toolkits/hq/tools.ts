@@ -72,7 +72,8 @@ const HqMessageView = Schema.Struct({
   // Display name: the contact's name from HQ, or "User" / "Host" / "System".
   authorName: Schema.String,
   authorThreadId: Schema.optionalKey(Schema.String),
-  kind: Schema.Literals(["text", "system", "task", "mention"]),
+  // Step 2 preview sync with the widened HqMessageKind contract (formal HqMessageView change in Step 9).
+  kind: Schema.Literals(["text", "system", "task", "mention", "activity", "result"]),
   body: Schema.String,
   replyToId: Schema.optionalKey(Schema.String),
   mentions: Schema.Array(Schema.String),
@@ -91,7 +92,7 @@ const HqRoomLogState = Schema.Struct({
   moderatorKey: Schema.String,
   // Contacts the moderator muted in this room; their posts are refused until the mute lapses.
   mutedKeys: Schema.Array(Schema.String),
-  // Members not online right now. The server has no presence signal yet, so this lists every member.
+  // Members not online right now: seats whose provider sessions are all detached.
   offlineMembers: Schema.Array(Schema.String),
   lastReadId: Schema.optionalKey(Schema.String),
   unreadCount: Schema.Number,
@@ -109,7 +110,7 @@ const HqReadTool = Tool.make("t3_hq_read", {
   ...shared,
   dependencies: [...shared.dependencies, SqlClient.SqlClient],
   description:
-    "Read the HQ contact layer of this server: the four persistent agent identities, the rooms they are members of, the membership requests waiting for the user, and the room message log. Pass roomId to read one room's log (rows ascending); since takes a message id (rows after it) or an epoch-ms timestamp (rows at or after it); limit keeps the newest rows (default 100, cap 500). Each room reports its moderator, muted contacts, offline members and the caller's last-read position; offlineMembers lists every member because the server has no presence signal yet. Only when a room has no log rows at all does the read fall back to projecting the room's resident thread (source \"projection\"). Call this before requesting to join a room.",
+    "Read the HQ contact layer of this server: the four persistent agent identities, the rooms they are members of, the membership requests waiting for the user, and the room message log. Pass roomId to read one room's log (rows ascending); since takes a message id (rows after it) or an epoch-ms timestamp (rows at or after it); limit keeps the newest rows (default 100, cap 500). Each room reports its moderator, muted contacts, offline members and the caller's last-read position; offlineMembers lists the members whose provider sessions are detached (a seat is online while a session stays attached). Only when a room has no log rows at all does the read fall back to projecting the room's resident thread (source \"projection\"). Call this before requesting to join a room.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     roomId: Schema.optionalKey(

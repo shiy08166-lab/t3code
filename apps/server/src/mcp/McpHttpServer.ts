@@ -58,6 +58,7 @@ import * as ThemeHandlers from "./toolkits/theme/handlers.ts";
 import * as HqClaudeMem from "./toolkits/hq/ClaudeMemClient.ts";
 import { HqToolkit } from "./toolkits/hq/tools.ts";
 import * as HqHandlers from "./toolkits/hq/handlers.ts";
+import * as HqDispatch from "./toolkits/hq/dispatch.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
 import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
@@ -1320,7 +1321,11 @@ const layerThemeToolkit = toolkitRegistration(ThemeToolkit, ThemeHandlers.layer)
 );
 
 const layerHqToolkit = toolkitRegistration(HqToolkit, HqHandlers.layer).pipe(
-  Layer.provide(ThreadCommandExecutor.layer),
+  // R1: ThreadCommandExecutor is intentionally NOT provided here — the HQ registry lock must
+  // stay shared with the ws.ts intent entry, so this requirement is satisfied once at the
+  // composition root (server.ts runServer chain). Step 8 headless dispatch (C4) resolves →
+  // worktree thread.create → prepareRun → locked running on ambient orchestration/git/provider.
+  Layer.provide(HqDispatch.layer),
   // The memory bridge stays optional: with no claude-mem origin configured it makes no request.
   Layer.provide(HqClaudeMem.layer.pipe(Layer.provide(FetchHttpClient.layer))),
 );

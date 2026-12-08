@@ -966,6 +966,7 @@ it.live.each([
               }),
             ),
         }),
+        ThreadCommandExecutor.layer,
         ProviderInstallationGate.layer,
         FetchHttpClient.layer,
       );
@@ -1122,6 +1123,7 @@ it.effect.each([
           streamChanges: Stream.unwrap(settingsChanges),
           subscribeChanges: settingsChanges,
         }),
+        ThreadCommandExecutor.layer,
       );
       const server = yield* RpcServer.makeNoSerialization(
         RpcGroup.make(WsSubscribeServerConfigRpc),
@@ -1379,6 +1381,7 @@ it.effect("access changes made while the snapshot loads reach the client after i
   }).pipe(
     Effect.provide(
       Layer.mergeAll(
+        ThreadCommandExecutor.layer,
         Layer.fresh(layerConfigSources),
         Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
         Layer.mock(ServerBrowser.ServerBrowser)({}),
@@ -1733,6 +1736,7 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
   }).pipe(
     Effect.provide(
       Layer.mergeAll(
+        ThreadCommandExecutor.layer,
         Layer.fresh(layerConfigSources),
         Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
         Layer.mock(ServerBrowser.ServerBrowser)({}),
@@ -1904,6 +1908,7 @@ it.effect("a missing thread worktree gets its project's skills in the cwd snapsh
   }).pipe(
     Effect.provide(
       Layer.mergeAll(
+        ThreadCommandExecutor.layer,
         Layer.fresh(layerConfigSources),
         Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
         Layer.mock(ServerBrowser.ServerBrowser)({}),
@@ -1977,6 +1982,7 @@ it.effect("a git action that fails partway still refreshes the repository status
   }).pipe(
     Effect.provide(
       Layer.mergeAll(
+        ThreadCommandExecutor.layer,
         Layer.fresh(layerConfigSources),
         Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
         Layer.mock(ServerBrowser.ServerBrowser)({}),
@@ -2064,6 +2070,7 @@ it.effect("a publish whose push fails still refreshes the new remote", () =>
   }).pipe(
     Effect.provide(
       Layer.mergeAll(
+        ThreadCommandExecutor.layer,
         Layer.fresh(layerConfigSources),
         Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
         Layer.mock(ServerBrowser.ServerBrowser)({}),
@@ -2623,6 +2630,7 @@ it.effect("ACP session RPCs list a thread missing its history and repair it on i
   }).pipe(
     Effect.provide(
       Layer.mergeAll(
+        ThreadCommandExecutor.layer,
         EventSink.layer.pipe(Layer.provideMerge(acpStores)),
         Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
         Layer.mock(ServerBrowser.ServerBrowser)({}),

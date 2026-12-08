@@ -224,6 +224,7 @@ import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as RunFinalizationService from "./orchestration-v2/RunFinalizationService.ts";
 import * as ProjectionMaintenance from "./orchestration-v2/ProjectionMaintenance.ts";
 import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
+import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import { makePersistedServerRuntimeState } from "./serverRuntimeState.ts";
 import { closeNonPrivateNetworkConnections, loopbackUrlHostForAddress } from "./startupAccess.ts";
 import * as OrchestrationHttp from "./orchestration-v2/http.ts";
@@ -1377,7 +1378,14 @@ const layerMakeServer = Layer.unwrap(
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),
     );
   }),
-).pipe(Layer.provide(ProcessRunner.layer));
+).pipe(
+  Layer.provide(ProcessRunner.layer),
+  // R1: the ONE ThreadCommandExecutor of this process, shared by the MCP HQ toolkit and the
+  // ws.ts hq.submitIntent / hq.markRead entries. A repeated provide stays one instance (Effect
+  // memoizes within a build); a split comes from a second build (the per-connection ws.ts
+  // stack), Layer.fresh, or a second make. See mcp/toolkits/hq/crossEntryLock.test.ts.
+  Layer.provide(ThreadCommandExecutor.layer),
+);
 
 export const runServer = Layer.launch(
   // For the layers above whose spawner requirement is not met by one of them.

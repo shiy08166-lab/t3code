@@ -1,9 +1,18 @@
+// @effect-diagnostics nodeBuiltinImport:off - fault-injection tests sabotage and read the real archive files.
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  hqRoomDispatchTargets,
+  hqRoomModeratorKey,
   ProviderInstanceId,
+  ServerSettingsError,
   ThreadId,
+  type HqMessageSetting,
   type HqRegistry,
+  type HqTaskSetting,
   type ServerSettings,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
@@ -24,7 +33,14 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as HqHandlers from "./handlers.ts";
+import { runModerator } from "./moderator.ts";
 import { HqToolkit } from "./tools.ts";
+import {
+  hqTaskAttemptCount,
+  normalizeRegistryAttempts,
+  persistRegistryChange,
+} from "./registryWrite.ts";
+import { archiveFilePath } from "./messageArchive.ts";
 import {
   bridgeOff,
   ClaudeMemClient,
@@ -114,15 +130,39 @@ const makeLayer = (
   };
 };
 
-// Server-side services the HQ handlers resolve: the projection store the read fallback and
-// panorama query, the crypto for ids, and the state directory the room-log archive writes to.
+// Server-side services the HQ handlers resolve: projection store (read fallback, panorama,
+// presence), crypto for ids, state dir for the archive. The provider-session tables mirror
+// migrations 055_OrchestrationV2 + OrchestrationV2/ProviderSessionBindings (+ Foundation
+// driver/instance columns), so onlineSeatKeys joins the schema production writes.
+const presenceTables = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE orchestration_v2_projection_provider_sessions (
+      provider_session_id TEXT PRIMARY KEY,
+      thread_id TEXT,
+      provider TEXT NOT NULL,
+      status TEXT NOT NULL,
+      model TEXT,
+      updated_at TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      driver TEXT,
+      provider_instance_id TEXT
+    )`;
+    yield* sql`CREATE TABLE orchestration_v2_projection_provider_session_bindings (
+      provider_session_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      PRIMARY KEY (provider_session_id, thread_id)
+    )`;
+  }),
+);
+
 const hqServerLayer = Layer.mergeAll(
-  NodeSqliteClient.layer({ filename: ":memory:" }),
   NodeCrypto.layer,
   ServerConfig.layerTest(process.cwd(), { prefix: "t3-hq-" }).pipe(
     Layer.provide(NodeServices.layer),
   ),
-);
+  presenceTables,
+).pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })));
 
 const provideHq = <R, E, RX>(layer: Layer.Layer<R, E, RX>) =>
   Effect.provide(
@@ -880,5 +920,580 @@ it.effect("thread memory is off until the server names a claude-mem origin", () 
         );
       expect(result).toMatchObject({ memoryBridge: "off", observations: [] });
     }).pipe(provideHqSql(layer));
+  }),
+);
+
+const mkTask = (id: string, overrides: Partial<HqTaskSetting> = {}): HqTaskSetting => ({
+  id,
+  title: `task ${id}`,
+  roomId: "g1",
+  status: "running",
+  ...overrides,
+});
+
+const registryWith = (tasks: ReadonlyArray<HqTaskSetting>): HqRegistry => ({
+  ...baseRegistry,
+  tasks: [...tasks],
+});
+
+it("hqTaskAttemptCount counts the retryOf lineage: chain length 1, 2, 3", () => {
+  const first = mkTask("t1", { status: "failed" });
+  const second = mkTask("t2", { status: "failed", retryOf: "t1" });
+  const third = mkTask("t3", { retryOf: "t2" });
+  const registry = registryWith([first, second, third]);
+  expect(hqTaskAttemptCount(registry, first)).toBe(1);
+  expect(hqTaskAttemptCount(registry, second)).toBe(2);
+  expect(hqTaskAttemptCount(registry, third)).toBe(3);
+});
+
+it("hqTaskAttemptCount keeps a persisted attempt above the lineage count", () => {
+  const second = mkTask("t2", { retryOf: "t1", attempt: 7 });
+  const registry = registryWith([mkTask("t1", { status: "failed" }), second]);
+  expect(hqTaskAttemptCount(registry, second)).toBe(7);
+});
+
+it("a stale persisted attempt cannot lower the lineage count and bypass the retry cap", () => {
+  const first = mkTask("t1", { status: "failed" });
+  const second = mkTask("t2", { status: "failed", retryOf: "t1" });
+  const third = mkTask("t3", { retryOf: "t2", attempt: 1 });
+  expect(hqTaskAttemptCount(registryWith([first, second, third]), third)).toBe(3);
+});
+
+it("hqTaskAttemptCount falls back to the lineage when the persisted attempt is not a positive integer", () => {
+  const second = mkTask("t2", { retryOf: "t1", attempt: 0 });
+  const registry = registryWith([mkTask("t1", { status: "failed" }), second]);
+  expect(hqTaskAttemptCount(registry, second)).toBe(2);
+});
+
+it("hqTaskAttemptCount stops at a dangling retryOf link", () => {
+  const orphan = mkTask("t2", { retryOf: "missing" });
+  expect(hqTaskAttemptCount(registryWith([orphan]), orphan)).toBe(1);
+});
+
+it("hqTaskAttemptCount stops at a cycle instead of looping forever", () => {
+  const a = mkTask("a", { retryOf: "b" });
+  const b = mkTask("b", { retryOf: "a" });
+  expect(hqTaskAttemptCount(registryWith([a, b]), a)).toBe(2);
+});
+
+it("normalizeRegistryAttempts clamps every present attempt to a positive integer", () => {
+  const registry = registryWith([
+    mkTask("zero", { attempt: 0 }),
+    mkTask("neg", { attempt: -3 }),
+    mkTask("frac", { attempt: 1.9 }),
+    mkTask("nan", { attempt: Number.NaN }),
+    mkTask("inf", { attempt: Number.POSITIVE_INFINITY }),
+    mkTask("ok", { attempt: 3 }),
+    mkTask("omitted"),
+  ]);
+  const attempts = Object.fromEntries(
+    normalizeRegistryAttempts(registry).tasks.map((task) => [task.id, task.attempt]),
+  );
+  expect(attempts.zero).toBe(1);
+  expect(attempts.neg).toBe(1);
+  expect(attempts.frac).toBe(1);
+  expect(attempts.nan).toBe(1);
+  expect(attempts.inf).toBe(1);
+  expect(attempts.ok).toBe(3);
+  expect(attempts.omitted).toBeUndefined();
+});
+
+// A registry whose getSettings reflects every committed patch, so a read INSIDE the lock sees the
+// rows an earlier writer persisted. updateSettings yields before committing: a real async gap
+// between read and write, so without the shared lock two fibers read the same base and lose a row.
+const lazyRegistryLayer = (initial: HqRegistry, options: { failFirstUpdate?: boolean } = {}) => {
+  const written: Array<ServerSettingsPatch> = [];
+  let current: HqRegistry = initial;
+  let updates = 0;
+  const layer = Layer.mergeAll(
+    ThreadCommandExecutor.layer,
+    Layer.mock(Settings.ServerSettingsService)({
+      getSettings: Effect.sync(() => ({ hqRegistry: current }) as unknown as ServerSettings),
+      updateSettings: (patch: ServerSettingsPatch) =>
+        Effect.gen(function* () {
+          yield* Effect.yieldNow;
+          updates += 1;
+          if (options.failFirstUpdate === true && updates === 1) {
+            return yield* new ServerSettingsError({
+              settingsPath: "hq-test-settings",
+              operation: "write-file",
+            });
+          }
+          written.push(patch);
+          if (patch.hqRegistry !== undefined) current = patch.hqRegistry;
+          return { hqRegistry: current } as unknown as ServerSettings;
+        }),
+    }),
+  );
+  return { written, layer };
+};
+
+const roomRow = (id: string): HqMessageSetting => ({
+  id,
+  roomId: "g1",
+  authorKey: "dsh",
+  authorThreadId: String(DSH_SEAT),
+  kind: "text",
+  body: id,
+  mentions: [],
+  createdAt: 1_000,
+  delivery: "sent",
+  attention: false,
+});
+
+it.effect("a fresh task failure reports attempt 1 to the moderator", () =>
+  Effect.gen(function* () {
+    const { layer, written } = makeLayer(taskFixture({ status: "running" }), DSH_SEAT);
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const result = yield* toolkit
+        .handle("t3_hq_task_update", { environmentId, taskId: "tk-1", status: "failed" })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(result).toMatchObject({ accepted: true, taskId: "tk-1", status: "failed" });
+      const stored = (written[0] as { hqRegistry: HqRegistry }).hqRegistry;
+      const retry = stored.messages?.find((message) => message.action === "retry");
+      expect(retry?.body).toBe(
+        "Task tk-1 failed (attempt 1). Retry 1 of 2: try another member or model.",
+      );
+      expect(retry?.attention).toBe(false);
+    }).pipe(provideHq(layer));
+  }),
+);
+
+it.effect("a second failure in a retry chain reports attempt 2 to the moderator", () =>
+  Effect.gen(function* () {
+    const { layer, written } = makeLayer(
+      registryWith([
+        mkTask("tk-1", { status: "failed", agentKey: "dsh" }),
+        mkTask("tk-2", { agentKey: "dsh", retryOf: "tk-1" }),
+      ]),
+      DSH_SEAT,
+    );
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const result = yield* toolkit
+        .handle("t3_hq_task_update", { environmentId, taskId: "tk-2", status: "failed" })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(result).toMatchObject({ accepted: true, taskId: "tk-2", status: "failed" });
+      const stored = (written[0] as { hqRegistry: HqRegistry }).hqRegistry;
+      const retry = stored.messages?.find((message) => message.action === "retry");
+      expect(retry?.body).toBe(
+        "Task tk-2 failed (attempt 2). Retry 2 of 2: try another member or model.",
+      );
+    }).pipe(provideHq(layer));
+  }),
+);
+
+it.effect("a third failure in a retry chain escalates to the user with attempt 3", () =>
+  Effect.gen(function* () {
+    const { layer, written } = makeLayer(
+      registryWith([
+        mkTask("tk-1", { status: "failed", agentKey: "dsh" }),
+        mkTask("tk-2", { status: "failed", agentKey: "dsh", retryOf: "tk-1" }),
+        mkTask("tk-3", { agentKey: "dsh", retryOf: "tk-2" }),
+      ]),
+      DSH_SEAT,
+    );
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const result = yield* toolkit
+        .handle("t3_hq_task_update", { environmentId, taskId: "tk-3", status: "failed" })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(result).toMatchObject({ accepted: true, taskId: "tk-3", status: "failed" });
+      const stored = (written[0] as { hqRegistry: HqRegistry }).hqRegistry;
+      const escalate = stored.messages?.find((message) => message.action === "escalate");
+      expect(escalate?.body).toBe(
+        "Task tk-3 failed 3 times; the user is asked to decide how to continue.",
+      );
+      expect(escalate?.attention).toBe(true);
+    }).pipe(provideHq(layer));
+  }),
+);
+
+it.effect("a persisted attempt is handed to the moderator verbatim", () =>
+  Effect.gen(function* () {
+    const { layer, written } = makeLayer(taskFixture({ status: "running", attempt: 2 }), DSH_SEAT);
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      yield* toolkit
+        .handle("t3_hq_task_update", { environmentId, taskId: "tk-1", status: "failed" })
+        .pipe(Stream.unwrap, Stream.runCollect);
+      const stored = (written[0] as { hqRegistry: HqRegistry }).hqRegistry;
+      const retry = stored.messages?.find((message) => message.action === "retry");
+      expect(retry?.body).toBe(
+        "Task tk-1 failed (attempt 2). Retry 2 of 2: try another member or model.",
+      );
+    }).pipe(provideHq(layer));
+  }),
+);
+
+it.effect("a stale attempt=1 on a third retry still escalates instead of bypassing the cap", () =>
+  Effect.gen(function* () {
+    const { layer, written } = makeLayer(
+      registryWith([
+        mkTask("tk-1", { status: "failed", agentKey: "dsh" }),
+        mkTask("tk-2", { status: "failed", agentKey: "dsh", retryOf: "tk-1" }),
+        mkTask("tk-3", { agentKey: "dsh", retryOf: "tk-2", attempt: 1 }),
+      ]),
+      DSH_SEAT,
+    );
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      yield* toolkit
+        .handle("t3_hq_task_update", { environmentId, taskId: "tk-3", status: "failed" })
+        .pipe(Stream.unwrap, Stream.runCollect);
+      const stored = (written[0] as { hqRegistry: HqRegistry }).hqRegistry;
+      const escalate = stored.messages?.find((message) => message.action === "escalate");
+      expect(escalate?.body).toBe(
+        "Task tk-3 failed 3 times; the user is asked to decide how to continue.",
+      );
+      expect(stored.messages?.some((message) => message.action === "retry")).toBe(false);
+    }).pipe(provideHq(layer));
+  }),
+);
+
+it.effect("the write path clamps a non-positive task attempt before persisting", () =>
+  Effect.gen(function* () {
+    const { written, layer } = lazyRegistryLayer(registryWith([mkTask("bad", { attempt: 0 })]));
+    yield* persistRegistryChange((registry) =>
+      Effect.succeed({
+        persist: true,
+        registry,
+        roomId: "",
+        rows: [],
+        finish: (persisted: HqRegistry) => Effect.succeed(persisted.tasks[0]?.attempt),
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layer, hqServerLayer)));
+    const stored = (written[0] as { hqRegistry: HqRegistry }).hqRegistry;
+    expect(stored.tasks[0]?.attempt).toBe(1);
+  }),
+);
+
+it.effect("two concurrent registry writes serialize under the shared lock and lose no rows", () =>
+  Effect.gen(function* () {
+    const { written, layer } = lazyRegistryLayer(baseRegistry);
+    const write = (id: string) =>
+      persistRegistryChange((registry) =>
+        Effect.succeed({
+          persist: true,
+          registry,
+          roomId: "g1",
+          rows: [roomRow(id)],
+          finish: (persisted: HqRegistry) => Effect.succeed(persisted.messages?.length ?? 0),
+        }),
+      );
+    // No McpInvocationContext is provided: a reactor with no calling thread persists unchanged.
+    yield* Effect.all([write("msg-concurrent-a"), write("msg-concurrent-b")], {
+      concurrency: "unbounded",
+    }).pipe(Effect.provide(Layer.mergeAll(layer, hqServerLayer)));
+    expect(written).toHaveLength(2);
+    const stored = (written.at(-1) as { hqRegistry: HqRegistry }).hqRegistry;
+    const ids = (stored.messages ?? []).map((message) => message.id);
+    expect(ids).toContain("msg-concurrent-a");
+    expect(ids).toContain("msg-concurrent-b");
+    expect(stored.messages).toHaveLength(2);
+  }),
+);
+
+const cappedMessages = (count: number): ReadonlyArray<HqMessageSetting> =>
+  Array.from({ length: count }, (_, index) => roomRow(`arch-${index}`));
+
+it.effect("an archive failure aborts the write, releases the lock and persists nothing", () =>
+  Effect.gen(function* () {
+    const { written, layer } = lazyRegistryLayer({
+      ...baseRegistry,
+      messages: [...cappedMessages(2005)],
+    });
+    yield* Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      // Sabotage the archive boundary: hq-archive exists as a FILE, so mkdir/append throws.
+      yield* Effect.promise(() => NodeFSP.mkdir(config.stateDir, { recursive: true }));
+      yield* Effect.promise(() =>
+        NodeFSP.writeFile(NodePath.join(config.stateDir, "hq-archive"), "blocker", "utf8"),
+      );
+      const failure = yield* persistRegistryChange((registry) =>
+        Effect.succeed({
+          persist: true,
+          registry,
+          roomId: "g1",
+          rows: [],
+          finish: () => Effect.succeed("unreachable"),
+        }),
+      ).pipe(Effect.flip);
+      expect(failure).toMatchObject({
+        code: "invalid_request",
+        message: "archiving HQ room messages failed; nothing was recorded",
+      });
+      expect(written).toHaveLength(0);
+      // The lock was released: a second write (no room to archive) completes, not deadlocks.
+      const count = yield* persistRegistryChange((registry) =>
+        Effect.succeed({
+          persist: true,
+          registry,
+          roomId: "",
+          rows: [],
+          finish: (persisted: HqRegistry) => Effect.succeed(persisted.messages?.length ?? 0),
+        }),
+      );
+      expect(count).toBe(2005);
+      expect(written).toHaveLength(1);
+    }).pipe(Effect.provide(Layer.mergeAll(layer, hqServerLayer)));
+  }),
+);
+
+it.effect(
+  "a settings failure after archiving leaves no partial write and no duplicate archive lines",
+  () =>
+    Effect.gen(function* () {
+      const { written, layer } = lazyRegistryLayer(
+        { ...baseRegistry, messages: [...cappedMessages(2005)] },
+        { failFirstUpdate: true },
+      );
+      yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const file = archiveFilePath(config.stateDir, "g1", "1970-01");
+        const failure = yield* persistRegistryChange((registry) =>
+          Effect.succeed({
+            persist: true,
+            registry,
+            roomId: "g1",
+            rows: [],
+            finish: () => Effect.succeed("unreachable"),
+          }),
+        ).pipe(Effect.flip);
+        expect(failure).toMatchObject({ code: "orchestration_error" });
+        // No partial registry write: the settings patch never committed.
+        expect(written).toHaveLength(0);
+        const firstArchive = yield* Effect.promise(() => NodeFSP.readFile(file, "utf8"));
+        expect(firstArchive.trim().split("\n")).toHaveLength(5);
+        // Retry: the registry still holds the archived rows, so they are offered again. Dedup by id
+        // must keep the archive at one line per row; the lock must have been released.
+        const count = yield* persistRegistryChange((registry) =>
+          Effect.succeed({
+            persist: true,
+            registry,
+            roomId: "g1",
+            rows: [roomRow("after-failure")],
+            finish: (persisted: HqRegistry) => Effect.succeed(persisted.messages?.length ?? 0),
+          }),
+        );
+        expect(count).toBe(2000);
+        expect(written).toHaveLength(1);
+        const secondArchive = yield* Effect.promise(() => NodeFSP.readFile(file, "utf8"));
+        const ids = secondArchive
+          .trim()
+          .split("\n")
+          .map((line) => (JSON.parse(line) as HqMessageSetting).id);
+        expect(ids).toHaveLength(6);
+        expect(new Set(ids).size).toBe(6);
+        const stored = (written[0] as { hqRegistry: HqRegistry }).hqRegistry;
+        expect(stored.messages?.some((message) => message.id === "after-failure")).toBe(true);
+        expect(stored.messages?.some((message) => message.id === "arch-0")).toBe(false);
+      }).pipe(Effect.provide(Layer.mergeAll(layer, hqServerLayer)));
+    }),
+);
+
+// Provider-session projection fixtures mirroring ProjectionStoreV2's SQL writer: `attached`
+// upserts the session and binds it to the seat thread; `updated` re-upserts status only and
+// keeps the binding; `detached` deletes the binding (the session row may linger, as in
+// production). Presence is the binding, never the session status.
+const attachSession = (sessionId: string, seat: ThreadId, status = "running") =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO orchestration_v2_projection_provider_sessions
+      (provider_session_id, thread_id, provider, status, updated_at, payload_json)
+      VALUES (${sessionId}, ${String(seat)}, 'codex', ${status}, '2026-12-08T00:00:00.000Z', '{}')
+      ON CONFLICT(provider_session_id) DO UPDATE SET
+        thread_id = excluded.thread_id, status = excluded.status`;
+    yield* sql`INSERT OR IGNORE INTO orchestration_v2_projection_provider_session_bindings
+      (provider_session_id, thread_id) VALUES (${sessionId}, ${String(seat)})`;
+  });
+
+const updateSessionStatus = (sessionId: string, seat: ThreadId, status: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO orchestration_v2_projection_provider_sessions
+      (provider_session_id, thread_id, provider, status, updated_at, payload_json)
+      VALUES (${sessionId}, ${String(seat)}, 'codex', ${status}, '2026-12-08T00:00:01.000Z', '{}')
+      ON CONFLICT(provider_session_id) DO UPDATE SET status = excluded.status`;
+  });
+
+const detachSession = (sessionId: string, seat: ThreadId) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`DELETE FROM orchestration_v2_projection_provider_session_bindings
+      WHERE provider_session_id = ${sessionId} AND thread_id = ${String(seat)}`;
+  });
+
+it.effect("presence BVA: attached online, updated stays online, detached offline", () =>
+  Effect.gen(function* () {
+    const { layer } = makeLayer(baseRegistry, DSH_SEAT);
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      // Read every room (no roomId) so the log fallback is not triggered; pick g1's state.
+      const readOffline = () =>
+        toolkit.handle("t3_hq_read", { environmentId }).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => {
+            const result = parts.at(-1)?.result as {
+              roomState: ReadonlyArray<{ roomId: string; offlineMembers: ReadonlyArray<string> }>;
+            };
+            return result.roomState.find((state) => state.roomId === "g1")?.offlineMembers;
+          }),
+        );
+      // Fresh projection: no session bound, so the seat is offline and listed in offlineMembers.
+      expect([...(yield* HqHandlers.onlineSeatKeys(baseRegistry))]).toEqual([]);
+      expect(yield* readOffline()).toEqual(["dsh"]);
+      // attached -> online, dropped from offlineMembers.
+      yield* attachSession("sess-dsh-1", DSH_SEAT);
+      expect([...(yield* HqHandlers.onlineSeatKeys(baseRegistry))]).toEqual(["dsh"]);
+      expect(yield* readOffline()).toEqual([]);
+      // updated (status jitter) keeps the binding -> still online.
+      yield* updateSessionStatus("sess-dsh-1", DSH_SEAT, "error");
+      expect([...(yield* HqHandlers.onlineSeatKeys(baseRegistry))]).toEqual(["dsh"]);
+      expect(yield* readOffline()).toEqual([]);
+      // detached -> offline again.
+      yield* detachSession("sess-dsh-1", DSH_SEAT);
+      expect([...(yield* HqHandlers.onlineSeatKeys(baseRegistry))]).toEqual([]);
+      expect(yield* readOffline()).toEqual(["dsh"]);
+    }).pipe(provideHq(layer));
+  }),
+);
+
+it.effect("presence: a seat stays online while one of its sessions remains bound", () =>
+  Effect.gen(function* () {
+    const { layer } = makeLayer(baseRegistry, DSH_SEAT);
+    yield* Effect.gen(function* () {
+      yield* attachSession("sess-dsh-1", DSH_SEAT);
+      yield* attachSession("sess-dsh-2", DSH_SEAT);
+      expect([...(yield* HqHandlers.onlineSeatKeys(baseRegistry))]).toEqual(["dsh"]);
+      // Detaching one of two sessions leaves the seat online.
+      yield* detachSession("sess-dsh-1", DSH_SEAT);
+      expect([...(yield* HqHandlers.onlineSeatKeys(baseRegistry))]).toEqual(["dsh"]);
+      // Only the last detach takes it offline.
+      yield* detachSession("sess-dsh-2", DSH_SEAT);
+      expect([...(yield* HqHandlers.onlineSeatKeys(baseRegistry))]).toEqual([]);
+    }).pipe(provideHq(layer));
+  }),
+);
+
+it.effect("moderator-offline rule input fires on a real detach, never on presence jitter", () =>
+  Effect.gen(function* () {
+    const { layer } = makeLayer(baseRegistry, DSH_SEAT);
+    yield* Effect.gen(function* () {
+      const room = baseRegistry.rooms[0]!;
+      const moderatorKey = hqRoomModeratorKey(baseRegistry, room);
+      expect(moderatorKey).toBe("dsh");
+      // The downstream trigger (Steps 10/11) derives moderator-offline from presence: it fires
+      // only when the moderator's seat is no longer online. Step 6 owns the presence read that
+      // gates it, so this composes onlineSeatKeys with the rule the way the reactor will.
+      const moderatorOfflineRecords = (onlineKeys: ReadonlySet<string>) =>
+        onlineKeys.has(moderatorKey)
+          ? []
+          : runModerator(
+              baseRegistry,
+              { roomId: room.id, event: "moderator-offline", moderatorKey },
+              5_000,
+            ).records;
+      yield* attachSession("sess-dsh-1", DSH_SEAT);
+      expect(moderatorOfflineRecords(yield* HqHandlers.onlineSeatKeys(baseRegistry))).toEqual([]);
+      // Status jitter (.updated) keeps the binding -> no fallback record.
+      yield* updateSessionStatus("sess-dsh-1", DSH_SEAT, "error");
+      yield* updateSessionStatus("sess-dsh-1", DSH_SEAT, "running");
+      expect(moderatorOfflineRecords(yield* HqHandlers.onlineSeatKeys(baseRegistry))).toEqual([]);
+      // A real detach hands the room to the host: one fallback record.
+      yield* detachSession("sess-dsh-1", DSH_SEAT);
+      const records = moderatorOfflineRecords(yield* HqHandlers.onlineSeatKeys(baseRegistry));
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ action: "fallback", targetKey: "dsh", kind: "system" });
+      expect(records[0]?.body).toContain("the host moderates Group One");
+    }).pipe(provideHq(layer));
+  }),
+);
+
+it.effect("dispatch targets reach an online seat and wait in the log once it detaches", () =>
+  Effect.gen(function* () {
+    const { layer } = makeLayer(baseRegistry, DSH_SEAT);
+    yield* Effect.gen(function* () {
+      const room = baseRegistry.rooms[0]!;
+      yield* attachSession("sess-dsh-1", DSH_SEAT);
+      const online = yield* HqHandlers.onlineSeatKeys(baseRegistry);
+      expect(hqRoomDispatchTargets(room, baseRegistry.agents, online)).toEqual(["dsh"]);
+      yield* detachSession("sess-dsh-1", DSH_SEAT);
+      const offline = yield* HqHandlers.onlineSeatKeys(baseRegistry);
+      expect(hqRoomDispatchTargets(room, baseRegistry.agents, offline)).toEqual([]);
+      const outcome = runModerator(
+        baseRegistry,
+        { roomId: room.id, event: "dispatch", mentioned: [], onlineKeys: offline },
+        6_000,
+      );
+      expect(outcome.records).toHaveLength(1);
+      expect(outcome.records[0]?.body).toContain("waits in the log");
+    }).pipe(provideHq(layer));
+  }),
+);
+
+it.effect(
+  "KD8: presence keys off session bindings, not run events; jitter leaves runs untouched",
+  () =>
+    Effect.gen(function* () {
+      const { layer } = makeLayer(baseRegistry, DSH_SEAT);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE orchestration_v2_projection_runs (
+        run_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        provider TEXT NOT NULL,
+        provider_thread_id TEXT,
+        status TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        completed_at TEXT,
+        payload_json TEXT NOT NULL
+      )`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES ('run-dsh', ${String(DSH_SEAT)}, 1, 'codex', 'completed', '2026-12-08T00:00:00.000Z', '{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+        VALUES ('run-claude', ${String(CLAUDE_SEAT)}, 1, 'codex', 'running', '2026-12-08T00:00:00.000Z', '{}')`;
+        const runsBefore =
+          yield* sql`SELECT run_id, status FROM orchestration_v2_projection_runs ORDER BY run_id`;
+        // A completed run does not offline an attached seat; a running run does not online a
+        // detached one (claude has a running run but no binding, so it stays offline).
+        yield* attachSession("sess-dsh-1", DSH_SEAT);
+        expect([...(yield* HqHandlers.onlineSeatKeys(baseRegistry))]).toEqual(["dsh"]);
+        // Presence jitter (.updated) changes no run row: the watchdog's run-event input is untouched.
+        yield* updateSessionStatus("sess-dsh-1", DSH_SEAT, "error");
+        yield* updateSessionStatus("sess-dsh-1", DSH_SEAT, "running");
+        expect([...(yield* HqHandlers.onlineSeatKeys(baseRegistry))]).toEqual(["dsh"]);
+        yield* detachSession("sess-dsh-1", DSH_SEAT);
+        expect([...(yield* HqHandlers.onlineSeatKeys(baseRegistry))]).toEqual([]);
+        const runsAfter =
+          yield* sql`SELECT run_id, status FROM orchestration_v2_projection_runs ORDER BY run_id`;
+        expect(runsAfter).toEqual(runsBefore);
+      }).pipe(provideHq(layer));
+    }),
+);
+
+it.effect("t3_hq_read copy describes real presence, not a missing signal", () =>
+  Effect.sync(() => {
+    const description = HqToolkit.tools.t3_hq_read.description ?? "";
+    expect(description).toContain("offlineMembers");
+    expect(description).toContain("detached");
+    expect(description).not.toContain("no presence signal");
   }),
 );

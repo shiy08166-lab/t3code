@@ -350,7 +350,7 @@ Wave 10 ─ [19]
 
 ### Setup
 
-#### Step 1 — 基线验证与决策锁定
+#### Step 1 — 基线验证与决策锁定 [DONE]
 
 - **目标**：确认代码锚点在 HEAD 仍有效，锁定 D1–D5，改动前拿到绿色基线。
 - **产出**：决策记录（scratchpad §1）；基线测试结果。
@@ -367,7 +367,7 @@ Wave 10 ─ [19]
 
 ### Foundational
 
-#### Step 2 — 契约扩展 + 纯 helper 上移（M1，KD6）
+#### Step 2 — 契约扩展 + 纯 helper 上移（M1，KD6） [DONE]
 
 - **目标**：增量 optional 字段 + 新行种 + 主持人配置 + 能力标签；把 web-only 纯 helper 上移 contracts 供服务端复用；旧行解码不破。
 - **产出**：`packages/contracts/src/hqRegistry.ts`（+契约测试）；`apps/web/src/hq/registry.ts` 改 re-export。
@@ -422,7 +422,7 @@ Wave 10 ─ [19]
     - [unit] Given 无用户 capabilityTags，When `resolveHqRegistry`，Then 落内置 per-provider 默认表。
     - [unit] Given moderator 带 model?/promptProfile?，When 解码，Then optional 保真、缺省不破。
 
-#### Step 3 — 单一锁写路径 + attempt 持久化（C3 + M2a，KD6/KD7，R8）
+#### Step 3 — 单一锁写路径 + attempt 持久化（C3 + M2a，KD6/KD7，R8） [DONE]
 
 - **目标**：抽 `registryWrite.ts` 为 handlers 与 reactors 唯一 registry 写路径（不依赖 `McpInvocationContext`）；修假重试计数。
 - **产出**：`apps/server/src/mcp/toolkits/hq/registryWrite.ts`；`handlers.ts` 委托它；`handlers.test.ts` 扩展。
@@ -472,7 +472,7 @@ Wave 10 ─ [19]
   - **回归**：
     - [unit] Given 既有 handlers 套件，When 迁移后跑，Then 全绿、函数签名保持。
 
-#### Step 4 — 服务端 HQ 写 RPC（KD7 选项 A 服务端半，R1）
+#### Step 4 — 服务端 HQ 写 RPC（KD7 选项 A 服务端半，R1） [代码完成 — 收口并入 Step 4b]
 
 - **目标**：全部 HQ registry 变更收口服务端意图（锁内经 C3）；readMarks 轻量 RPC。
 - **产出**：`HQ_REGISTRY_WS_METHODS` + `HqRegistryIntent` Schema（packages/contracts/src/hqRegistry.ts）；`apps/server/src/ws.ts` handlers；鉴权/埋点注册；并发测试。
@@ -528,9 +528,50 @@ Wave 10 ─ [19]
 
 - **Fallback（D1=B）**：本步改为 M7 `serverSettings.ts` hqRegistry patch revision/CAS 守卫 + stale 拒绝；Step 5 相应缩小（见 KD7 差量）。
 
+#### Step 4b — 执行器接线修复 + 跨入口共享锁验证（新增，阻塞 Step 5）
+
+- **背景（实测根因）**：
+  - (a) `apps/server/src/mcp/McpHttpServer.ts:1323-1330`：`Layer.provide(HqDispatch.layer)` 位于 `Layer.provide(ThreadCommandExecutor.layer)` **之后** → HqDispatch 的 `ThreadCommandExecutor` 需求逃出 `layerHqToolkit`，传播到 `McpHttpServer.layerTools` 的所有组合者（CLI 程序 `binCli.ts:44` 的 layerCliRuntime、`provider/AgentContextBudget.test.ts:121`）→ 根 typecheck 118 错。
+  - (b) `apps/server/src/ws.ts`：`serverUpdateSettings` 现调用 `commitWholeRegistry`（需执行器）→ `ws.test.ts` 未提供的测试层 16 错。
+  - 合计：根 `pnpm typecheck` EXIT=2 / 134 错（本轮之前为 42/42 绿）。
+- **目标**：根 typecheck 恢复绿，且 MCP toolkit 与 WS intent 两条入口解析**同一个** `ThreadCommandExecutor` 实例（R1 共享锁），并用测试证明。
+- **产出**：`McpHttpServer.ts` layerHqToolkit 接线调整；组合根部单一执行器提供；`binCli.ts` / `cli/*.test.ts` / `ws.test.ts` 测试层补齐；跨入口并发测试。
+- **成功标准**：
+  - 不得用「再 provide 一次」制造第二个实例（provide 两次 = 两把锁，R1 失效）。
+  - 根 `pnpm typecheck` EXIT 0（42/42）。
+  - 新增跨入口并发测试：MCP seat 写（t3_hq_post）× WS `hq.submitIntent` 交错 → 无丢行；现 `registryIntents.test.ts` 只覆盖 intent×intent，未覆盖 R1 真风险面。
+  - 既有 74 个 HQ 服务端测试保持绿。
+- **子任务**：(1) 定位组合根部唯一执行器来源（`orchestration-v2/runtimeLayer.ts:115/164/207/264` 已有 4 处 provide，需确认 ws.ts 与 MCP toolkit 解析同一实例）；(2) 调整 layerHqToolkit 顺序 / 移除 toolkit 私有实例；(3) CLI 与 ws 测试层补齐；(4) 跨入口并发测试（含负向对照）；(5) 根 typecheck + HQ 测试全绿。
+- **Depends on**：Step 4、Step 8。**Blocks**：Step 5、Step 10（R1 门禁）。**Agent**：opus。**Wave**：4.5。
+- **风险+缓解**：共享锁配错（High）→ 跨入口并发测试必须做负向对照（故意分离实例时测试必须失败）；CLI 运行时缺服务（Med）→ 补 provide，不得放宽类型。
+- **体量**：Small-Medium。**覆盖**：R1（共享锁）、KD7。
+- **Verification**：HIGH → 单个对抗评审（阈值 4.0，拒收 5.0 幻觉分）。rubric：共享锁正确性 0.35 / typecheck 绿 0.25 / 跨入口并发测试含负向对照 0.25 / 无第二实例且无放宽类型 0.15。
+- **评审欠账（本轮补齐）**：Step 4（HIGH→Panel）、Step 6（MEDIUM）、Step 8（HIGH→Panel）因额度只做了最小实现 + 自审；基础段（Step 1–5）提交前补一次合并对抗评审。
+
+#### Step 4c — MCP 读路径 seat 门禁（R6 隔离补漏，用户已批准）
+
+- **背景（核查实测）**：
+  - `apps/server/src/mcp/McpHttpServer.ts:1391-1407` 把 `layerHqToolkit` 挂进 `layerTools`，:1421-1425 注释明确「Calls are never gated」→ 任何 MCP 客户端都能调用 HQ 工具。
+  - 写路径已 seat-gated（`handlers.ts:256-268` 的 `t3_hq_post` 对 null/未知 seat 返回 `invalidRequest("caller thread is not an HQ seat")`；:513/:645/:788 同型），但**读路径不是**：`handlers.ts:155` 把 `caller === undefined` 当作用户，返回全量 `registry.rooms`（含私聊直聊房间）。
+  - 后果：任何 agent 线程（含 Step 8 派活子线程 `server:hq-dispatch:<taskId>`，无 seatThreadId）都能读全部 HQ 房间，与 R6「子线程无 HQ 凭证」的声明不符。
+  - web 不经 MCP 读（`HqPage.tsx` 用 `onCommit` / `hqRegistry*`；`HqPanoramaPage.tsx:247` 读 `settings.hqRegistry`），故改为 seat-only 不影响界面。
+- **目标**：MCP 读路径与写路径一致，要求调用者是已登记的 seat；非 seat 一律拒绝。
+- **产出**：`handlers.ts` 的 `t3_hq_read` 门禁；`roomLog.test.ts` 中「非 agent 线程读全部」那条固化测试改为期望拒绝，并新增「派活子线程 id 读被拒」用例；工具描述与注释同步（不得再声称用户可经 MCP 读）。
+- **成功标准**：
+  - 非 seat（含 `server:hq-dispatch:*`、`mcp:user-thread`、null）读全部房间或单房间均被拒。
+  - seat 仍只能读 `hqRoomCanRead` 范围内的房间（不放大权限）。
+  - 既有 HQ 服务端测试保持绿。
+- **子任务**：(1) 读 handler 门禁；(2) 翻转 + 新增测试；(3) 工具描述/注释更新；(4) 回归。
+- **Depends on**：Step 4b（同一批文件先修完接线）。**Blocks**：Step 9（MCP 工具扩展）。**Agent**：sonnet。**Wave**：4.6。
+- **风险+缓解**：误伤合法读者（Med）→ 先确认无其他非 seat 合法读者（web 走 settings/WS）；后续若需要「用户经 MCP 读」，必须改为显式用户身份，而不是「找不到 seat 就当用户」。
+- **体量**：Small。**覆盖**：R6 隔离 / 直聊房间隐私。
+- **Verification**：MEDIUM → 单评审（阈值 4.0，拒收 5.0 幻觉分）。rubric：门禁正确性 0.40 / 测试覆盖含派活子线程 id 0.30 / 未误伤 seat 读 0.30。
+- **本轮不做（用户决定）**：给派活子线程的 MCP 配置排除 HQ toolkit（纵深防御，留 phase-2）。
+
 #### Step 5 — Web 写路径收口（KD7 选项 A web 半，M8 部分，R1）
 
 - **目标**：web 只发意图，零整份 registry commit；乐观 UI 保留。
+- **范围修订（Step 4 实测）**：Step 4 的 `HqRegistryIntent` 只覆盖 11 类命名写点；delivery/context 类写点仍走「整份 commit + 版本守卫」（`ws.ts` 的 `commitWholeRegistry`）。本步必须补齐这些 intent 以达成「零整份 commit」，或在 DoD 中显式记录接受降级。
 - **产出**：`apps/web/src/components/hq/HqPage.tsx`、`apps/web/src/components/settings/HqRegistrySettings.tsx`、`apps/web/src/hq/registry.ts`、RPC client 包装（仿 `apps/web/src/state/orchestration.ts`）；浏览器测试 **`apps/web/src/components/hq/HqPage.browser.test.tsx` + `apps/web/src/components/settings/HqRegistrySettings.browser.test.tsx`**（vite browser 项目，`apps/web/vite.config.ts:144` provider=playwright，setup=`apps/web/test/browserSetup.ts`）。
 - **成功标准**：
   - `commit`（HqPage.tsx:355）与 HqRegistrySettings.tsx:291 不再 `updateSettings({hqRegistry})`，改 `hq.submitIntent`；readMarks（HqPage.tsx:204 `nextReadMark`→onCommit）走 `hq.markRead`，客户端合并。
@@ -579,7 +620,7 @@ Wave 10 ─ [19]
 
 - **Fallback（D1=B）**：缩为「commit 携带 revision + 冲突 re-read 重试 helper」（Small）。
 
-#### Step 6 — Presence 投影（M2d，R5）
+#### Step 6 — Presence 投影（M2d，R5） [DONE]
 
 - **目标**：`onlineSeatKeys()` 从空 stub 到真实 presence。
 - **产出**：`handlers.ts:52` `onlineSeatKeys` 改读 `provider-session.attached/updated/detached` 投影（ProjectionStoreV2）；`tools.ts:94–95` offline 文案更新；测试。
@@ -620,7 +661,7 @@ Wave 10 ─ [19]
 
 > 相位校正（judge gap 6）：Step 7–13 为服务端编排 plumbing（能力解析/派活/工具/镜像/reactor/看门狗/集思广益），非用户故事；原"User Stories"标签误组，已拆为 Server Orchestration（7–13）与 Web UX（14–17）。
 
-#### Step 7 — 能力解析（C5 + C10，KD5）
+#### Step 7 — 能力解析（C5 + C10，KD5） [DONE]
 
 - **目标**：把联系人解析为可无头派活的 provider 实例 + 模型选择，带 fallback 链与明确错误。
 - **产出**：`apps/server/src/mcp/toolkits/hq/capabilities.ts` + `capabilities.test.ts`。
@@ -669,7 +710,7 @@ Wave 10 ─ [19]
   - **enablement**：
     - [integration] Given project enablement 过滤（ThreadManagementService:465–473），When resolve，Then 禁用实例不入选。
 
-#### Step 8 — 无头派活生命周期（C4 + C9 + M5 依赖，KD3）
+#### Step 8 — 无头派活生命周期（C4 + C9 + M5 依赖，KD3） [DONE — 接线缺陷并入 Step 4b]
 
 - **目标**：scoped prompt→`thread.create`+worktree+`prepareRun`→running{providerRef}，子线程无 seat/无 HQ 凭证，幂等。
 - **产出**：`apps/server/src/mcp/toolkits/hq/dispatch.ts` + `dispatch.test.ts`；`McpHttpServer.ts:1322–1326` `layerHqToolkit` 提供 C4/C5 + ThreadLaunch/ThreadManagement/gitDriver。
@@ -1390,3 +1431,16 @@ Wave 10 ─ [19]
 - 设计经 brainstorm 逐节确认（用户均批准）：定位(协作旗舰)→编排者(主持人大脑+系统 plumbing)→第1节(角色+不当信使闭环)→第2节(拆解逐个击破+集思广益+主持人中介)→第3节(UI+错误+测试)；异构一等公民为用户热爱（m06921）。
 - 排序更新：协作旗舰先设计透（本任务）；coding R1 状态总览作辅助快赢并行/稍后；t12 DSH 首探小 bug 顺手修。
 - **Phase-2 跟进任务（本任务的显式承诺，非静默缩水）**：自定义 ACP（`acp|cli-bridge|http` transport）无头派活，经 `apps/server/src/provider/Drivers/AcpRegistrySessions.ts` 补 headless 线程创建路径，恢复 AC-10/AC-12 原始全口径（含自定义 ACP 混群无头 + bring-your-own 无头分派）。D1 若改判 B，按 KD7 fallback 差量替换 Step 4/5。NC1–NC3 默认假设待用户确认，若变更同步对应 AC。
+
+## 用户决策记录（2026-12-08，实施前已定）
+
+- **执行模型**：实现/评审子代理用 `mimo-v2.6pro`（provider：Xiaomi MiMo token plan（China））。若某步需要用户批复而未及时批复 → 停下等待，不自行推进。
+- **主持人（moderator）大脑**：临时使用 `K3.1-pro`（provider：kimi）。实施 Step 11 前必须先确认它在 Binturong 中对应的 provider 实例与准确模型 id。
+- **Playwright**：批准安装 chromium（走 npmmirror），用于 Step 5 / Step 18 的浏览器测试。
+- **派活白名单**：4 个内置 agent（dsh / claude / opencode / codex）全部放开。
+- **自治边界**：重试上限 2、看门狗 120s、刷屏静音 10 分钟、每房间 2000 条归档 —— 本轮**先写死为常量**（用户决定），后续再抬成配置；归档目录 `~/.binturong/hq-archive/`。
+- **Step 5 降级选择**：补齐 delivery/context 两类 intent，不保留整份 commit 通道。
+- **Step 4b 接线**：允许修改 CLI 运行时（`binCli.ts` 的 layerCliRuntime + 6 个 CLI 测试层）以补齐 `ThreadCommandExecutor` 依赖；纯补依赖，不改 CLI 行为。共享锁必须在组合根部只建一次，并拆掉 `layerHqToolkit` 里的私有实例。
+- **低优先尾巴**：4 项（归档损坏行永久卡住归档、attempt 不回写链下限、Step 9 done/failed 缺 resultRef 守卫、缺 `hqAgentHasSeat` helper）并入 Step 9 / Step 18。
+- **t20（coding 模式 R1 状态总览）**：旗舰收尾之后再做。
+- **提交规则**：每个 commit 前必须先问用户。

@@ -446,6 +446,14 @@ import {
   HqThreadMemoryInput,
   HqThreadMemoryResult,
 } from "./hqMemory.ts";
+import {
+  HQ_REGISTRY_WS_METHODS,
+  HqMarkReadInput,
+  HqMarkReadResult,
+  HqRegistryIntent,
+  HqRegistryIntentResult,
+} from "./hqRegistry.ts";
+import { OrchestratorMcpFailure } from "./orchestratorMcp.ts";
 
 export const WS_METHODS = {
   projectsListEntries: "projects.listEntries",
@@ -929,7 +937,7 @@ const WsServerUpdateSettingsRpc = Rpc.make(WS_METHODS.serverUpdateSettings, {
     providerInstanceMutation: Schema.optionalKey(ProviderInstanceMutation),
   }),
   success: ServerSettings,
-  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError, OrchestratorMcpFailure]),
 });
 
 const WsServerDiscoverSourceControlRpc = Rpc.make(WS_METHODS.serverDiscoverSourceControl, {
@@ -1629,6 +1637,18 @@ const WsHqThreadMemoryRpc = Rpc.make(WS_METHODS.hqThreadMemory, {
   payload: HqThreadMemoryInput,
   success: HqThreadMemoryResult,
   error: Schema.Union([HqMemoryReadError, EnvironmentAuthorizationError]),
+});
+
+const WsHqSubmitIntentRpc = Rpc.make(HQ_REGISTRY_WS_METHODS.submitIntent, {
+  payload: HqRegistryIntent,
+  success: HqRegistryIntentResult,
+  error: Schema.Union([OrchestratorMcpFailure, EnvironmentAuthorizationError]),
+});
+
+const WsHqMarkReadRpc = Rpc.make(HQ_REGISTRY_WS_METHODS.markRead, {
+  payload: HqMarkReadInput,
+  success: HqMarkReadResult,
+  error: Schema.Union([OrchestratorMcpFailure, EnvironmentAuthorizationError]),
 });
 
 const WsAssetsCreateUrlRpc = Rpc.make(WS_METHODS.assetsCreateUrl, {
@@ -2428,6 +2448,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsAgentSessionsImportRpc,
   WsHqMemoryBadgesRpc,
   WsHqThreadMemoryRpc,
+  WsHqSubmitIntentRpc,
+  WsHqMarkReadRpc,
   WsAssetsCreateUrlRpc,
   WsAssetsPersistChatAttachmentsRpc,
   WsAttachmentsCreateUploadUrlRpc,

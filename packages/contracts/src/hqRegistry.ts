@@ -31,16 +31,36 @@ export type HqAgentCapabilities = typeof HqAgentCapabilities.Type;
 export const HqAgentAdmission = Schema.Literals(["admitted", "pending"]);
 export type HqAgentAdmission = typeof HqAgentAdmission.Type;
 
+/**
+ * Decode default for a contact whose seat thread has not been provisioned yet. Provider-instance
+ * members and the moderator may exist before a seat is created; old rows carrying a real
+ * seatThreadId decode unchanged. Seat bootstrap (ensureModeratorSeat) treats this sentinel as
+ * "no seat yet" and provisions a real thread, replacing it. It is never a live thread id.
+ */
+export const HQ_UNPROVISIONED_SEAT_THREAD_ID: ThreadId = ThreadId.make("hq:unprovisioned");
+
 export const HqAgentSetting = Schema.Struct({
   key: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
   shortName: TrimmedString,
-  seatThreadId: ThreadId,
+  /**
+   * The contact's seat thread. Optional on the wire so a contact can exist before its seat is
+   * provisioned (moderator auto-bootstrap, bring-your-own without a pasted thread); a missing
+   * value decodes to HQ_UNPROVISIONED_SEAT_THREAD_ID, and old rows carrying a real id are kept.
+   */
+  seatThreadId: ThreadId.pipe(
+    Schema.withDecodingDefault(Effect.succeed(HQ_UNPROVISIONED_SEAT_THREAD_ID)),
+  ),
   model: TrimmedString,
   color: TrimmedString,
   /** Omitted means the built-in default, which is a native T3 seat. */
   transport: Schema.optionalKey(HqAgentTransport),
   capabilities: Schema.optionalKey(HqAgentCapabilities),
+  /**
+   * Dispatch capability tags (e.g. "code", "review"). Omitted means the built-in per-provider
+   * default, which resolveHqRegistry fills; users may edit them (A1). HQ never auto-probes them.
+   */
+  capabilityTags: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   admission: Schema.optionalKey(HqAgentAdmission),
   /**
    * The machine this contact's seat thread runs on (a linked or SSH environment). Omitted means the
@@ -117,6 +137,10 @@ export const HqTaskStatus = Schema.Literals([
 ]);
 export type HqTaskStatus = typeof HqTaskStatus.Type;
 
+/** Who originated a task's dispatch; omitted means no recorded origin (a plain user task). */
+export const HqTaskDispatchOrigin = Schema.Literals(["moderator", "user", "system"]);
+export type HqTaskDispatchOrigin = typeof HqTaskDispatchOrigin.Type;
+
 export const HqTaskSetting = Schema.Struct({
   id: TrimmedNonEmptyString,
   title: TrimmedNonEmptyString,
@@ -136,6 +160,14 @@ export const HqTaskSetting = Schema.Struct({
   providerRef: Schema.optionalKey(TrimmedNonEmptyString),
   /** Terminal outcome reference, set together with `done` or `failed`. */
   resultRef: Schema.optionalKey(TrimmedString),
+  /** Persisted retry count along the retryOf chain; omitted means the first attempt (1). */
+  attempt: Schema.optional(Schema.Number),
+  /** Task this one retries: a retry is a NEW task pointing back, never a reopened terminal task. */
+  retryOf: Schema.optional(TrimmedNonEmptyString),
+  /** Task ids that must reach `done` before this task may dispatch (the AC-04 dependency guard). */
+  dependsOn: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  /** Who originated the dispatch: the moderator automation, the user, or the system. */
+  dispatchOrigin: Schema.optional(HqTaskDispatchOrigin),
 });
 export type HqTaskSetting = typeof HqTaskSetting.Type;
 
@@ -220,7 +252,14 @@ export const HqObservationSetting = Schema.Struct({
 });
 export type HqObservationSetting = typeof HqObservationSetting.Type;
 
-export const HqMessageKind = Schema.Literals(["text", "system", "task", "mention"]);
+export const HqMessageKind = Schema.Literals([
+  "text",
+  "system",
+  "task",
+  "mention",
+  "activity",
+  "result",
+]);
 export type HqMessageKind = typeof HqMessageKind.Type;
 
 export const HqMessageDelivery = Schema.Literals(["pending", "sent", "failed"]);
@@ -286,8 +325,28 @@ export const HqRegistry = Schema.Struct({
   messages: Schema.optionalKey(Schema.Array(HqMessageSetting)),
   /** Last read message id per room, for unread counts. */
   readMarks: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, TrimmedNonEmptyString)),
+  /**
+   * Timestamp of the last accepted read mark per room (Step 4 markRead latest-wins). Optional so
+   * registries written before the intent path existed still decode; a missing stamp means "no mark
+   * yet", so the first markRead always wins. Kept beside readMarks so unread counting is unchanged.
+   */
+  readMarkAt: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, Schema.Number)),
+  /**
+   * Monotonic write revision (Step 4 R11 version-skew guard). Optional so old rows decode as 0;
+   * the single locked write path bumps it on every persist, and a stale whole-registry commit
+   * carrying a lower revision is rejected once the intent path is live.
+   */
+  revision: Schema.optionalKey(Schema.Number),
   /** Who moderates rooms without their own owner; omitted means the host seat. */
-  moderator: Schema.optionalKey(Schema.Struct({ agentKey: TrimmedNonEmptyString })),
+  moderator: Schema.optionalKey(
+    Schema.Struct({
+      agentKey: TrimmedNonEmptyString,
+      /** Moderator model override; omitted means the contact's own model (A5). */
+      model: Schema.optional(TrimmedString),
+      /** Moderator prompt profile; omitted means the built-in default profile (A5). */
+      promptProfile: Schema.optional(TrimmedString),
+    }),
+  ),
   joinPolicy: Schema.optionalKey(HqJoinPolicy),
   /** Contacts a "whitelist" join policy admits without asking. */
   whitelist: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
@@ -588,6 +647,21 @@ export function hqRegistrySetTaskStatus(
   });
 }
 
+/**
+ * Insert or replace one task by id. A pure registry edit: the state machine is enforced by
+ * hqRegistrySetTaskStatus, so an upsert carries whatever status the caller already validated.
+ * Dependency links (dependsOn) and retry lineage (retryOf/attempt) are preserved verbatim.
+ */
+export function hqRegistryUpsertTask(registry: HqRegistry, task: HqTaskSetting): HqRegistry {
+  const exists = registry.tasks.some((current) => current.id === task.id);
+  return {
+    ...registry,
+    tasks: exists
+      ? registry.tasks.map((current) => (current.id === task.id ? task : current))
+      : [...registry.tasks, task],
+  };
+}
+
 /** Rows a room keeps in the registry before the oldest ones move to the archive. */
 export const HQ_MESSAGE_CAP_PER_ROOM = 2000;
 
@@ -629,6 +703,24 @@ export function hqRegistryAppendMessage(
   const messages = registry.messages ?? [];
   if (messages.some((row) => row.id === message.id)) return registry;
   return { ...registry, messages: [...messages, message] };
+}
+
+/**
+ * Append one internal message, keeping the bus inside a single identity. Traffic is
+ * dropped (registry unchanged) unless the sender is an instance of the owning identity
+ * and, for a directed message, the recipient is another instance of the same identity.
+ */
+export function hqRegistryAppendInternalMessage(
+  registry: HqRegistry,
+  message: HqInternalMessageSetting,
+): HqRegistry {
+  const from = registry.contexts.find((context) => context.id === message.fromContextId);
+  if (!from || from.agentKey !== message.agentKey) return registry;
+  if (message.toContextId !== undefined) {
+    const to = registry.contexts.find((context) => context.id === message.toContextId);
+    if (!to || to.agentKey !== message.agentKey) return registry;
+  }
+  return { ...registry, internalMessages: [...registry.internalMessages, message] };
 }
 
 /** The rows beyond the per-room cap, oldest first. The caller archives them first. */
@@ -831,3 +923,179 @@ export function hqRoomOfflineMemberKeys(
   const members = room.kind === "group" ? room.memberKeys : [room.agentKey];
   return members.filter((agentKey) => !onlineKeys.has(agentKey));
 }
+
+/** Upsert one contact by key: replace the existing row or append a new one. */
+export function hqRegistryUpsertAgent(registry: HqRegistry, agent: HqAgentSetting): HqRegistry {
+  const exists = registry.agents.some((current) => current.key === agent.key);
+  return {
+    ...registry,
+    agents: exists
+      ? registry.agents.map((current) => (current.key === agent.key ? agent : current))
+      : [...registry.agents, agent],
+  };
+}
+
+/** Adding a contact also adds it to every group room and gives it a 1:1 room, so it is reachable at once. */
+export function hqRegistryAddAgent(registry: HqRegistry, agent: HqAgentSetting): HqRegistry {
+  if (registry.agents.some((current) => current.key === agent.key)) return registry;
+  const groups = registry.rooms.map((room) =>
+    room.kind === "group" && !room.memberKeys.includes(agent.key)
+      ? { ...room, memberKeys: [...room.memberKeys, agent.key] }
+      : room,
+  );
+  const hasDirect = registry.rooms.some(
+    (room) => room.kind === "direct" && room.agentKey === agent.key,
+  );
+  const direct: HqRoomSetting = {
+    id: agent.key,
+    kind: "direct",
+    name: agent.name,
+    threadId: agent.seatThreadId,
+    agentKey: agent.key,
+  };
+  return {
+    ...registry,
+    agents: [...registry.agents, agent],
+    rooms: hasDirect ? groups : [...groups, direct],
+  };
+}
+
+/** Removing a contact also drops its direct room, group memberships, instances and owned records. */
+export function hqRegistryRemoveAgent(registry: HqRegistry, key: string): HqRegistry {
+  return {
+    ...registry,
+    agents: registry.agents.filter((agent) => agent.key !== key),
+    rooms: registry.rooms
+      .filter((room) => room.kind !== "direct" || room.agentKey !== key)
+      .map((room) => {
+        if (room.kind !== "group") return room;
+        const { ownerKey, observerKeys, ...rest } = room;
+        const observers = (observerKeys ?? []).filter((observerKey) => observerKey !== key);
+        const owner = ownerKey === key ? undefined : ownerKey;
+        return {
+          ...rest,
+          memberKeys: rest.memberKeys.filter((memberKey) => memberKey !== key),
+          ...(owner === undefined ? {} : { ownerKey: owner }),
+          ...(observers.length === 0 ? {} : { observerKeys: observers }),
+        };
+      }),
+    tasks: registry.tasks.map((task) => {
+      if (task.agentKey !== key) return task;
+      const { agentKey: _dropped, ...rest } = task;
+      return rest;
+    }),
+    contexts: registry.contexts.filter((context) => context.agentKey !== key),
+    internalMessages: registry.internalMessages.filter((message) => message.agentKey !== key),
+    events: registry.events.filter((event) => event.actorId !== key),
+    observations: registry.observations.filter((observation) => observation.authorKey !== key),
+    membershipRequests: registry.membershipRequests.filter(
+      (request) =>
+        request.agentKey !== key && !(request.state === "pending" && request.requestedBy === key),
+    ),
+  };
+}
+
+/** Upsert one room by id: replace the existing row or append a new one. */
+export function hqRegistryUpsertRoom(registry: HqRegistry, room: HqRoomSetting): HqRegistry {
+  const exists = registry.rooms.some((current) => current.id === room.id);
+  return {
+    ...registry,
+    rooms: exists
+      ? registry.rooms.map((current) => (current.id === room.id ? room : current))
+      : [...registry.rooms, room],
+  };
+}
+
+/**
+ * Latest-wins read mark for the markRead RPC: an out-of-order older `at` never overwrites a newer
+ * mark. The position-based hqRegistryMarkRead stays for the UI; this stamp-based variant is what
+ * the server intent merges so concurrent reads cannot regress the mark.
+ */
+export function hqRegistryMarkReadAt(
+  registry: HqRegistry,
+  roomId: string,
+  messageId: string,
+  at: number,
+): HqRegistry {
+  const previous = registry.readMarkAt?.[roomId];
+  if (previous !== undefined && at < previous) return registry;
+  return {
+    ...registry,
+    readMarks: { ...registry.readMarks, [roomId]: messageId },
+    readMarkAt: { ...registry.readMarkAt, [roomId]: at },
+  };
+}
+
+/** WS methods for the HQ registry write funnel (mirrors ORCHESTRATION_V2_WS_METHODS). */
+export const HQ_REGISTRY_WS_METHODS = {
+  submitIntent: "hq.submitIntent",
+  markRead: "hq.markRead",
+} as const;
+
+/**
+ * One HQ registry mutation. The union covers every web write point that commits the registry;
+ * the server applies each variant inside persistRegistryChange under HQ_REGISTRY_LOCK. Ids and
+ * timestamps are supplied by the caller so contracts stay deterministic (no clock/random here).
+ */
+export const HqRegistryIntent = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("postUserMessage"), message: HqMessageSetting }),
+  Schema.Struct({ type: Schema.Literal("createRoom"), room: HqRoomSetting }),
+  Schema.Struct({
+    type: Schema.Literal("renameRoom"),
+    roomId: TrimmedNonEmptyString,
+    name: TrimmedString,
+  }),
+  Schema.Struct({ type: Schema.Literal("addAgent"), agent: HqAgentSetting }),
+  Schema.Struct({ type: Schema.Literal("removeAgent"), agentKey: TrimmedNonEmptyString }),
+  Schema.Struct({
+    type: Schema.Literal("setRoomMembership"),
+    roomId: TrimmedNonEmptyString,
+    memberKeys: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+    observerKeys: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+    ownerKey: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("setModerator"),
+    agentKey: Schema.NullOr(TrimmedNonEmptyString),
+    model: Schema.optional(TrimmedString),
+    promptProfile: Schema.optional(TrimmedString),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("setCapabilityTags"),
+    agentKey: TrimmedNonEmptyString,
+    capabilityTags: Schema.Array(TrimmedNonEmptyString),
+  }),
+  Schema.Struct({ type: Schema.Literal("upsertTask"), task: HqTaskSetting }),
+  Schema.Struct({
+    type: Schema.Literal("taskAction"),
+    taskId: TrimmedNonEmptyString,
+    status: HqTaskStatus,
+    providerRef: Schema.optional(TrimmedString),
+    resultRef: Schema.optional(TrimmedString),
+    at: Schema.Number,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("retractAction"),
+    recordId: TrimmedNonEmptyString,
+    at: Schema.Number,
+  }),
+]);
+export type HqRegistryIntent = typeof HqRegistryIntent.Type;
+
+/** Result of one submitted intent: accepted plus the new write revision for the caller. */
+export const HqRegistryIntentResult = Schema.Struct({
+  accepted: Schema.Boolean,
+  revision: Schema.Number,
+});
+export type HqRegistryIntentResult = typeof HqRegistryIntentResult.Type;
+
+/** Lightweight read-mark RPC payload; carries no whole-registry data. */
+export const HqMarkReadInput = Schema.Struct({
+  roomId: TrimmedNonEmptyString,
+  messageId: TrimmedNonEmptyString,
+  at: Schema.Number,
+});
+export type HqMarkReadInput = typeof HqMarkReadInput.Type;
+
+export const HqMarkReadResult = Schema.Struct({ accepted: Schema.Boolean });
+export type HqMarkReadResult = typeof HqMarkReadResult.Type;

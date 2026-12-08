@@ -2,9 +2,12 @@ import { EMPTY_HQ_REGISTRY, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  HQ_AGENTS,
+  HQ_ROOMS,
   hqRegistryCreateGroup,
   hqRegistryOpenDirectRoom,
   hqRegistryRestartRoomSession,
+  resolveHqRegistry,
   type HqAgent,
 } from "./registry";
 
@@ -40,5 +43,35 @@ describe("hqRegistryRestartRoomSession", () => {
     const restarted = hqRegistryRestartRoomSession(withDirect, room.id);
     expect(restarted).toBe(withDirect);
     expect(restarted.rooms[0]?.threadId).toBe(agent.seatThreadId);
+  });
+});
+
+describe("resolveHqRegistry capabilityTags defaults (Step 2)", () => {
+  it("fills the built-in per-provider default tags when the user set none", () => {
+    const view = resolveHqRegistry(null);
+    const byKey = new Map(view.agents.map((agent) => [agent.key, agent.capabilityTags]));
+    expect(byKey.get("dsh")).toEqual(["code", "review", "orchestration"]);
+    expect(byKey.get("claude")).toEqual(["code", "review", "reasoning"]);
+    expect(byKey.get("opencode")).toEqual(["code", "review"]);
+    expect(byKey.get("codex")).toEqual(["code", "review"]);
+  });
+
+  it("falls back to the generic default for a bring-your-own contact", () => {
+    const byo: HqAgent = {
+      key: "byo",
+      name: "BYO",
+      shortName: "B",
+      seatThreadId: ThreadId.make("mcp:byo"),
+      model: "m",
+      color: "#000000",
+    };
+    const view = resolveHqRegistry({ ...EMPTY_HQ_REGISTRY, agents: [byo], rooms: HQ_ROOMS });
+    expect(view.agents.find((agent) => agent.key === "byo")?.capabilityTags).toEqual(["code"]);
+  });
+
+  it("keeps user-edited capabilityTags instead of overwriting them", () => {
+    const edited: HqAgent = { ...HQ_AGENTS[1]!, capabilityTags: ["review"] };
+    const view = resolveHqRegistry({ ...EMPTY_HQ_REGISTRY, agents: [edited], rooms: HQ_ROOMS });
+    expect(view.agents.find((agent) => agent.key === "claude")?.capabilityTags).toEqual(["review"]);
   });
 });

@@ -42,9 +42,9 @@ export const archiveFilePath = (stateDir: string, roomId: string, month: string)
   NodePath.join(stateDir, "hq-archive", `${fileSafe(roomId)}-${month}.jsonl`);
 
 /**
- * Append rows to the room's archive, one JSON object per line, UTF-8, grouped by
- * the month each row was created in. The directory is created on demand. Rows
- * are appended in the order given and never rewritten.
+ * Append rows to the room's archive, one JSON object per line, UTF-8, grouped by the month each
+ * row was created in. Rows already archived (by id) are skipped, so a re-write after a failed
+ * settings persist never duplicates archive lines. The directory is created on demand.
  */
 export const archiveMessages = (
   rows: ReadonlyArray<HqMessageSetting>,
@@ -63,9 +63,22 @@ export const archiveMessages = (
       for (const [month, batch] of byMonth) {
         const file = archiveFilePath(options.stateDir, options.roomId, month);
         await NodeFSP.mkdir(NodePath.dirname(file), { recursive: true });
+        const archived = new Set<string>();
+        try {
+          const existing = await NodeFSP.readFile(file, "utf8");
+          for (const line of existing.split("\n")) {
+            if (line.trim().length === 0) continue;
+            // @effect-diagnostics-next-line globalJsonInEffect:off - a corrupt archive line throws here and is rethrown into the typed HqMessageArchiveError catch below.
+            archived.add((JSON.parse(line) as HqMessageSetting).id);
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        const fresh = batch.filter((row) => !archived.has(row.id));
+        if (fresh.length === 0) continue;
         await NodeFSP.appendFile(
           file,
-          `${batch.map((row) => JSON.stringify(row)).join("\n")}\n`,
+          `${fresh.map((row) => JSON.stringify(row)).join("\n")}\n`,
           "utf8",
         );
       }
