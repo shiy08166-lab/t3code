@@ -252,7 +252,7 @@ it.effect("read reports an observer caller its read-only role", () =>
   }),
 );
 
-it.effect("read without a seat thread reports no caller seat", () =>
+it.effect("read without a seat thread is refused", () =>
   Effect.gen(function* () {
     const { layer } = makeLayer(baseRegistry, ThreadId.make("mcp:plain-thread"));
     yield* Effect.gen(function* () {
@@ -263,14 +263,12 @@ it.effect("read without a seat thread reports no caller seat", () =>
           Stream.runCollect,
           Effect.map((parts) => parts.at(-1)?.result),
         );
+      // R6: a caller that is not a registered seat has no HQ credentials to read with.
       const result = yield* call({ environmentId });
       expect(result).toMatchObject({
-        agents: [
-          { key: "dsh", isCaller: false },
-          { key: "claude", isCaller: false },
-        ],
+        code: "invalid_request",
+        message: "caller thread is not an HQ seat",
       });
-      expect(JSON.stringify(result)).not.toContain('"callerSeat"');
     }).pipe(provideHq(layer));
   }),
 );

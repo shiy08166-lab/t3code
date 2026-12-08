@@ -618,7 +618,7 @@ it.effect("t3_hq_read gives a seat that is in no room an empty scope when no roo
   }),
 );
 
-it.effect("t3_hq_read lets the user's own thread read every room when no roomId is given", () =>
+it.effect("t3_hq_read refuses a caller that is not a registered seat", () =>
   Effect.gen(function* () {
     const registry: HqRegistry = {
       ...logged,
@@ -633,14 +633,31 @@ it.effect("t3_hq_read lets the user's own thread read every room when no roomId 
         },
       ],
     };
-    // A thread that is not any agent's seat is the user's own thread: it reads every room.
+    // R6: a thread that is not any agent's seat has no HQ credentials and reads nothing.
     const { layer } = makeLayer(registry, ThreadId.make("mcp:user-thread"));
     const { context, toolkit } = yield* openToolkit(layer);
     const result = yield* toolkit
       .handle("t3_hq_read", { environmentId })
       .pipe(collect, Effect.provide(context));
-    const read = result as { roomState: Array<{ roomId: string }> };
-    expect(read.roomState.map((room) => room.roomId)).toEqual(["g1", "d1"]);
+    expect(result).toMatchObject({
+      code: "invalid_request",
+      message: "caller thread is not an HQ seat",
+    });
+  }),
+);
+
+it.effect("t3_hq_read refuses a dispatched work thread that is not a seat", () =>
+  Effect.gen(function* () {
+    // A Step 8 dispatch child (server:hq-dispatch:<taskId>) carries no seat either.
+    const { layer } = makeLayer(logged, ThreadId.make("server:hq-dispatch:t1"));
+    const { context, toolkit } = yield* openToolkit(layer);
+    const result = yield* toolkit
+      .handle("t3_hq_read", { environmentId, roomId: "g1" })
+      .pipe(collect, Effect.provide(context));
+    expect(result).toMatchObject({
+      code: "invalid_request",
+      message: "caller thread is not an HQ seat",
+    });
   }),
 );
 

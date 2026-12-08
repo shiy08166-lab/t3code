@@ -567,6 +567,7 @@ Wave 10 ─ [19]
 - **体量**：Small。**覆盖**：R6 隔离 / 直聊房间隐私。
 - **Verification**：MEDIUM → 单评审（阈值 4.0，拒收 5.0 幻觉分）。rubric：门禁正确性 0.40 / 测试覆盖含派活子线程 id 0.30 / 未误伤 seat 读 0.30。
 - **本轮不做（用户决定）**：给派活子线程的 MCP 配置排除 HQ toolkit（纵深防御，留 phase-2）。
+- **残口显式接受（用户决定，评审 should-fix）**：`t3_hq_threads`（`handlers.ts:405-486` 全景视图）无 seat 门禁，非 seat（含 `server:hq-dispatch:*`）仍可枚举线程/seatAgentKey/roomId/标题（不含消息正文）；归入 Step 9 / phase-2，与「派活子线程排除 HQ toolkit」一并处理（届时补门禁或显式豁免），不在本步收口。
 
 #### Step 5 — Web 写路径收口（KD7 选项 A web 半，M8 部分，R1）
 
@@ -1430,7 +1431,7 @@ Wave 10 ─ [19]
 - 关联：t5/t6（房间消息日志+主持人，已落地 568991e887）、t11（Mac 联动席位绑机器）、t19（双模式选择，coding 辅助）、t20（coding 模式吸收 Orca，R1 状态总览辅助快赢）。
 - 设计经 brainstorm 逐节确认（用户均批准）：定位(协作旗舰)→编排者(主持人大脑+系统 plumbing)→第1节(角色+不当信使闭环)→第2节(拆解逐个击破+集思广益+主持人中介)→第3节(UI+错误+测试)；异构一等公民为用户热爱（m06921）。
 - 排序更新：协作旗舰先设计透（本任务）；coding R1 状态总览作辅助快赢并行/稍后；t12 DSH 首探小 bug 顺手修。
-- **Phase-2 跟进任务（本任务的显式承诺，非静默缩水）**：自定义 ACP（`acp|cli-bridge|http` transport）无头派活，经 `apps/server/src/provider/Drivers/AcpRegistrySessions.ts` 补 headless 线程创建路径，恢复 AC-10/AC-12 原始全口径（含自定义 ACP 混群无头 + bring-your-own 无头分派）。D1 若改判 B，按 KD7 fallback 差量替换 Step 4/5。NC1–NC3 默认假设待用户确认，若变更同步对应 AC。
+- **Phase-2 跟进任务（本任务的显式承诺，非静默缩水）**：自定义 ACP（`acp|cli-bridge|http` transport）无头派活，经 `apps/server/src/provider/Drivers/AcpRegistrySessions.ts` 补 headless 线程创建路径，恢复 AC-10/AC-12 原始全口径（含自定义 ACP 混群无头 + bring-your-own 无头分派）。D1 若改判 B，按 KD7 fallback 差量替换 Step 4/5。NC1–NC3 默认假设待用户确认，若变更同步对应 AC。`t3_hq_threads` 全景视图 seat 门禁（Step 4c 评审 should-fix，用户决定归入 Step 9 / phase-2：补门禁或显式豁免，与派活子线程排除 HQ toolkit 一并处理）。
 
 ## 用户决策记录（2026-12-08，实施前已定）
 

@@ -133,18 +133,22 @@ export const layer = McpToolAccess.toLayer(HqToolkit, {
       const registry = yield* readRegistry(settings);
       const seatThreadId = yield* callerSeatThreadId;
       const caller = findCallerSeat(registry, seatThreadId);
+      // R6: reads are seat-only like the writes — a caller without a seat has no HQ credentials.
+      if (caller === undefined) {
+        return yield* invalidRequest("caller thread is not an HQ seat");
+      }
       const now = yield* Clock.currentTimeMillis;
       const cap =
         limit === undefined || limit <= 0
           ? HQ_READ_DEFAULT_LIMIT
           : Math.min(Math.floor(limit), HQ_READ_MAX_LIMIT);
-      // A seat reads the rooms it is in; a caller without a seat (the user's own thread) reads every room.
+      // A seat reads the rooms it is in (R6: nobody reads a wider scope).
       const only =
         roomId === undefined ? undefined : registry.rooms.find((room) => room.id === roomId);
       if (roomId !== undefined && only === undefined) {
         return yield* invalidRequest(`room ${roomId} is not an HQ room`);
       }
-      if (only !== undefined && caller !== undefined && !hqRoomCanRead(only, caller.key)) {
+      if (only !== undefined && !hqRoomCanRead(only, caller.key)) {
         return yield* invalidRequest(
           `${caller.key} is not in ${only.name}; request membership first`,
         );
@@ -152,9 +156,7 @@ export const layer = McpToolAccess.toLayer(HqToolkit, {
       const inScope =
         only !== undefined
           ? [only]
-          : caller === undefined
-            ? registry.rooms
-            : registry.rooms.filter((room) => hqRoomCanRead(room, caller.key));
+          : registry.rooms.filter((room) => hqRoomCanRead(room, caller.key));
       const logRows = inScope.map((room) => hqMessagesForRoom(registry.messages, room.id));
       const after = sinceFilter(since);
       const messages = inScope
@@ -201,26 +203,22 @@ export const layer = McpToolAccess.toLayer(HqToolkit, {
       });
       return {
         environmentId: scope.environmentId,
-        ...(caller === undefined
-          ? {}
-          : {
-              callerSeat: {
-                key: caller.key,
-                name: caller.name,
-                seatThreadId: String(caller.seatThreadId),
-                isCaller: true,
-                selfEdit: caller.capabilities?.selfEdit ?? "harness-native",
-              },
-            }),
+        callerSeat: {
+          key: caller.key,
+          name: caller.name,
+          seatThreadId: String(caller.seatThreadId),
+          isCaller: true,
+          selfEdit: caller.capabilities?.selfEdit ?? "harness-native",
+        },
         agents: registry.agents.map((agent) => ({
           key: agent.key,
           name: agent.name,
           seatThreadId: String(agent.seatThreadId),
-          isCaller: caller !== undefined && agent.key === caller.key,
+          isCaller: agent.key === caller.key,
           selfEdit: agent.capabilities?.selfEdit ?? "harness-native",
         })),
         rooms: registry.rooms.map((room) => {
-          const callerRole = caller === undefined ? null : hqRoomRole(room, caller.key);
+          const callerRole = hqRoomRole(room, caller.key);
           return {
             id: room.id,
             kind: room.kind,

@@ -110,12 +110,12 @@ const HqReadTool = Tool.make("t3_hq_read", {
   ...shared,
   dependencies: [...shared.dependencies, SqlClient.SqlClient],
   description:
-    "Read the HQ contact layer of this server: the four persistent agent identities, the rooms they are members of, the membership requests waiting for the user, and the room message log. Pass roomId to read one room's log (rows ascending); since takes a message id (rows after it) or an epoch-ms timestamp (rows at or after it); limit keeps the newest rows (default 100, cap 500). Each room reports its moderator, muted contacts, offline members and the caller's last-read position; offlineMembers lists the members whose provider sessions are detached (a seat is online while a session stays attached). Only when a room has no log rows at all does the read fall back to projecting the room's resident thread (source \"projection\"). Call this before requesting to join a room.",
+    "Read the HQ contact layer of this server as a registered HQ seat: the four persistent agent identities, the rooms they are members of, the membership requests waiting for the user, and the room message log. Reads are seat-only: a caller thread that is not a registered seat is refused. Pass roomId to read one room's log (rows ascending); since takes a message id (rows after it) or an epoch-ms timestamp (rows at or after it); limit keeps the newest rows (default 100, cap 500). Each room reports its moderator, muted contacts, offline members and the caller's last-read position; offlineMembers lists the members whose provider sessions are detached (a seat is online while a session stays attached). Only when a room has no log rows at all does the read fall back to projecting the room's resident thread (source \"projection\"). Call this before requesting to join a room.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     roomId: Schema.optionalKey(
       Schema.String.annotate({
-        description: "One HQ room to read the log of; omitted reads every room.",
+        description: "One HQ room to read the log of; omitted reads every room the caller is in.",
       }),
     ),
     since: Schema.optionalKey(
