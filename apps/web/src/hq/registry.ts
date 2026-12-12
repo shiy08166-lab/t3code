@@ -108,13 +108,17 @@ const HQ_BUILT_IN_CAPABILITY_TAGS: Readonly<Record<string, readonly string[]>> =
 };
 const HQ_DEFAULT_CAPABILITY_TAGS: readonly string[] = ["code"];
 
+/** A contact's effective dispatch tags: the user's edit, else the built-in per-provider default (A1). */
+export function hqAgentCapabilityTags(agent: HqAgent): readonly string[] {
+  return (
+    agent.capabilityTags ?? HQ_BUILT_IN_CAPABILITY_TAGS[agent.key] ?? HQ_DEFAULT_CAPABILITY_TAGS
+  );
+}
+
 /** Fill a contact's capability tags with the built-in per-provider default when the user set none. */
 function withDefaultCapabilityTags(agent: HqAgent): HqAgent {
   if (agent.capabilityTags !== undefined) return agent;
-  return {
-    ...agent,
-    capabilityTags: HQ_BUILT_IN_CAPABILITY_TAGS[agent.key] ?? HQ_DEFAULT_CAPABILITY_TAGS,
-  };
+  return { ...agent, capabilityTags: hqAgentCapabilityTags(agent) };
 }
 
 export const HQ_GROUP_ROOM: HqRoom = {
