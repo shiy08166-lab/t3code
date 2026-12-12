@@ -15,6 +15,7 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { ClaudeMemClient, MemoryBridgeState } from "./ClaudeMemClient.ts";
+import { HqDispatchService } from "./dispatch.ts";
 
 const shared = {
   failure: OrchestratorMcpFailure,
@@ -27,6 +28,9 @@ const shared = {
     ServerConfig.ServerConfig,
     ThreadCommandExecutor.ThreadCommandExecutor,
     SecureRandom.SecureRandom,
+    // t3_hq_dispatch hands the literal spawn to HqDispatchService, which the server
+    // provides at the composition root (HqDispatch.layer).
+    HqDispatchService,
   ],
 };
 
@@ -149,7 +153,7 @@ const HqReadTool = Tool.make("t3_hq_read", {
 const HqPostTool = Tool.make("t3_hq_post", {
   ...shared,
   description:
-    "As an HQ seat, post one message to an HQ room's durable log: the room's source of truth for what was said. Mention contacts by key to put them first in the dispatch order. Posts are refused while the seat is muted or not a member; more than 6 posts in 60 seconds mutes the seat for 10 minutes. Pass the same clientRef to retry a post safely: the second call returns the first row instead of writing another. Only works from a live seat thread whose seat thread id is registered in HQ. Live full-access or default caller thread only.",
+    'As an HQ seat, post one message to an HQ room\'s durable log: the room\'s source of truth for what was said. Mention contacts by key to put them first in the dispatch order. Posts are refused while the seat is muted or not a member; more than 6 posts in 60 seconds mutes the seat for 10 minutes. Pass the same clientRef to retry a post safely: the second call returns the first row instead of writing another. As the room\'s moderator, pass action "mute" with targetKey to mute a contact (body is the reason) or action "retract" with targetKey to undo its mute; a non-moderator seat is refused. Only works from a live seat thread whose seat thread id is registered in HQ. Live full-access or default caller thread only.',
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     roomId: Schema.String.annotate({ description: "The HQ room to post in." }),
@@ -168,6 +172,14 @@ const HqPostTool = Tool.make("t3_hq_post", {
         description: "Idempotency key: re-posting with the same ref returns the first row.",
       }),
     ),
+    action: Schema.optionalKey(
+      Schema.Literals(["mute", "retract"]).annotate({
+        description: 'Moderator-only: "mute" silences a contact, "retract" undoes its mute.',
+      }),
+    ),
+    targetKey: Schema.optionalKey(
+      Schema.String.annotate({ description: "Contact key the moderator action applies to." }),
+    ),
   }),
   success: Schema.Struct({
     accepted: Schema.Boolean,
@@ -177,6 +189,8 @@ const HqPostTool = Tool.make("t3_hq_post", {
     kind: Schema.optionalKey(Schema.Literals(["text", "mention"])),
     createdAt: Schema.optionalKey(Schema.Number),
     duplicate: Schema.optionalKey(Schema.Boolean),
+    action: Schema.optionalKey(Schema.Literals(["mute", "retract"])),
+    targetKey: Schema.optionalKey(Schema.String),
     reason: Schema.optionalKey(Schema.String),
   }),
 }).annotate(Tool.Destructive, true);
@@ -208,11 +222,17 @@ const HqMembershipRequestTool = Tool.make("t3_hq_membership_request", {
 const HqTaskUpdateTool = Tool.make("t3_hq_task_update", {
   ...shared,
   description:
-    "As an HQ seat, move one of your own tasks along its state machine (proposed, approved, running, waiting_approval, blocked, done, failed, cancelled). Entering running needs a providerRef the first time; done/failed accept a resultRef. Observer seats cannot dispatch into their task's room. Only works from a live seat thread whose seat thread id is registered in HQ. Live full-access or default caller thread only.",
+    "As an HQ seat, move one of your own tasks along its state machine (proposed, approved, running, waiting_approval, blocked, done, failed, cancelled), or reassign it to another contact in the room via agentKey. Entering running needs a providerRef the first time; done/failed accept a resultRef. Reassigning swaps the owner without dispatch when the task is proposed/approved, or cancels the running thread and re-dispatches to the new assignee when it is running. Observer seats cannot dispatch into their task's room. Only works from a live seat thread whose seat thread id is registered in HQ. Live full-access or default caller thread only.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     taskId: Schema.String.annotate({ description: "The HQ task to move." }),
-    status: HqTaskStatus.annotate({ description: "Target state of the task." }),
+    status: Schema.optionalKey(HqTaskStatus.annotate({ description: "Target state of the task." })),
+    agentKey: Schema.optionalKey(
+      Schema.String.annotate({
+        description:
+          "Reassign the task to this contact key; a running task is cancelled and re-dispatched to the new assignee.",
+      }),
+    ),
     providerRef: Schema.optionalKey(
       Schema.String.annotate({
         description: "Dispatch record; required the first time a task enters running.",
@@ -227,6 +247,8 @@ const HqTaskUpdateTool = Tool.make("t3_hq_task_update", {
     agentKey: Schema.optionalKey(Schema.String),
     taskId: Schema.optionalKey(Schema.String),
     status: Schema.optionalKey(HqTaskStatus),
+    reassignedTo: Schema.optionalKey(Schema.String),
+    providerRef: Schema.optionalKey(Schema.String),
     reason: Schema.optionalKey(Schema.String),
   }),
 }).annotate(Tool.Destructive, true);
@@ -356,11 +378,86 @@ const HqObserveWriteTool = Tool.make("t3_hq_observe_write", {
   }),
 }).annotate(Tool.Destructive, true);
 
+// One planned line of a decomposition card: a subtask with who takes it and why.
+const HqTaskSubtaskInput = Schema.Struct({
+  title: Schema.String.annotate({ description: "Short title of this subtask." }),
+  agentKey: Schema.optionalKey(
+    Schema.String.annotate({ description: "Contact key this subtask is assigned to." }),
+  ),
+  reason: Schema.optionalKey(
+    Schema.String.annotate({ description: "Why this subtask suits that assignee." }),
+  ),
+});
+
+const HqTaskCreateTool = Tool.make("t3_hq_task_create", {
+  ...shared,
+  description:
+    "As the room's moderator, create one proposed HQ task and post its decomposition card. The task is created as proposed with its room and assignee settled, and its dependsOn links reject any dependency cycle at creation (self, two- and three-task cycles are refused; a DAG is accepted). Pass subtasks (at least two) to write the decomposition card: each line names its assignee and reason. Moderator-only: a non-moderator seat is refused. Only works from a live seat thread whose seat thread id is registered in HQ. Live full-access or default caller thread only.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    roomId: Schema.String.annotate({ description: "The HQ room the task is discussed in." }),
+    title: Schema.String.annotate({ description: "Title of the new task." }),
+    agentKey: Schema.optionalKey(
+      Schema.String.annotate({
+        description: "Contact key the task is assigned to; omitted means the room owns it.",
+      }),
+    ),
+    dependsOn: Schema.optionalKey(
+      Schema.Array(Schema.String).annotate({
+        description: "Task ids that must be done before this task may dispatch.",
+      }),
+    ),
+    subtasks: Schema.optionalKey(
+      Schema.Array(HqTaskSubtaskInput).annotate({
+        description: "Decomposition lines (at least two): each subtask's assignee and reason.",
+      }),
+    ),
+    body: Schema.optionalKey(
+      Schema.String.annotate({ description: "Extra context shown on the decomposition card." }),
+    ),
+  }),
+  success: Schema.Struct({
+    accepted: Schema.Boolean,
+    agentKey: Schema.optionalKey(Schema.String),
+    roomId: Schema.optionalKey(Schema.String),
+    taskId: Schema.optionalKey(Schema.String),
+    status: Schema.optionalKey(HqTaskStatus),
+    dependsOn: Schema.optionalKey(Schema.Array(Schema.String)),
+    subtaskIds: Schema.optionalKey(Schema.Array(Schema.String)),
+    reason: Schema.optionalKey(Schema.String),
+  }),
+}).annotate(Tool.Destructive, true);
+
+const HqDispatchTool = Tool.make("t3_hq_dispatch", {
+  ...shared,
+  description:
+    "As the room's moderator, dispatch one approved or proposed HQ task: it auto-approves (NC1) and enters running with a dispatch record, never behind an explicit approval gate. Refuses a task whose dependsOn are not all done (AC-04) and refuses to dispatch a task assigned to a muted contact (AC-20). Moderator-only: a non-moderator seat is refused. Only works from a live seat thread whose seat thread id is registered in HQ. Live full-access or default caller thread only.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    taskId: Schema.String.annotate({ description: "The HQ task to dispatch." }),
+    prompt: Schema.optionalKey(
+      Schema.String.annotate({
+        description: "Scoped prompt for the subtask; defaults to its title.",
+      }),
+    ),
+  }),
+  success: Schema.Struct({
+    accepted: Schema.Boolean,
+    agentKey: Schema.optionalKey(Schema.String),
+    taskId: Schema.optionalKey(Schema.String),
+    status: Schema.optionalKey(HqTaskStatus),
+    providerRef: Schema.optionalKey(Schema.String),
+    reason: Schema.optionalKey(Schema.String),
+  }),
+}).annotate(Tool.Destructive, true);
+
 export const HqToolkit = Toolkit.make(
   HqReadTool,
   HqPostTool,
   HqMembershipRequestTool,
   HqTaskUpdateTool,
+  HqTaskCreateTool,
+  HqDispatchTool,
   HqThreadsTool,
   HqThreadMemoryTool,
   HqObserveWriteTool,

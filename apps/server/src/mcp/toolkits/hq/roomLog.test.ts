@@ -27,6 +27,7 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as HqHandlers from "./handlers.ts";
 import { HqToolkit } from "./tools.ts";
+import { HqDispatchService } from "./dispatch.ts";
 import { bridgeOff, ClaudeMemClient } from "./ClaudeMemClient.ts";
 
 const environmentId = EnvironmentId.make("environment:hq");
@@ -187,6 +188,14 @@ const openToolkit = <R, E, RX>(layer: Layer.Layer<R, E, RX>) =>
       McpToolAccess.HandlersLayer.layer(HqHandlers.layer).pipe(
         Layer.provideMerge(layer),
         Layer.provideMerge(serverLayer),
+        // The toolkit declares HqDispatchService; these room-log tests never dispatch, so a
+        // stub that would die if called is enough to satisfy it.
+        Layer.provideMerge(
+          Layer.succeed(HqDispatchService, {
+            dispatchTask: () => Effect.die("dispatch is not expected in roomLog tests"),
+            cancel: () => Effect.die("dispatch is not expected in roomLog tests"),
+          }),
+        ),
       ),
     );
     const toolkit = yield* HqToolkit.pipe(Effect.provide(context));

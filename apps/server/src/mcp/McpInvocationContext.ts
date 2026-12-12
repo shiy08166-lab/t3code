@@ -4,6 +4,7 @@ import {
   McpCapabilityUnavailableError,
   OrchestratorMcpFailure,
   PreviewAutomationUnavailableError,
+  type ProjectId,
   type ProviderInstanceId,
   type ProviderInteractionMode,
   type OrchestrationV2LinkedSender,
@@ -140,6 +141,12 @@ export interface McpInvocationScope {
   readonly requestNamespace: string;
   readonly thread: McpThreadCaller | undefined;
   readonly client: McpClientCaller | undefined;
+  /**
+   * The project this caller's work lands in, when the transport knows it (e.g. an HQ
+   * dispatch spawning a child thread into it). Optional: transports that only carry a
+   * thread id leave it unset, and handlers that need a project resolve it themselves.
+   */
+  readonly projectId?: ProjectId | undefined;
   /** False while the Linked environments beta is off here; `/mcp` reads it per request. */
   readonly linkedEnvironments?: boolean;
   /**

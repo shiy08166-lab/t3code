@@ -7,7 +7,10 @@ import {
   EnvironmentId,
   hqRoomDispatchTargets,
   hqRoomModeratorKey,
+  hqRegistrySetTaskStatus,
+  ProjectId,
   ProviderInstanceId,
+  RunId,
   ServerSettingsError,
   ThreadId,
   type HqMessageSetting,
@@ -33,6 +36,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as HqHandlers from "./handlers.ts";
+import { HqDispatchService, type HqCancelInput, type HqDispatchInput } from "./dispatch.ts";
 import { runModerator } from "./moderator.ts";
 import { HqToolkit } from "./tools.ts";
 import {
@@ -51,6 +55,7 @@ import {
 const environmentId = EnvironmentId.make("environment:hq");
 const DSH_SEAT = ThreadId.make("mcp:seat-dsh");
 const CLAUDE_SEAT = ThreadId.make("mcp:seat-claude");
+const CODEX_SEAT = ThreadId.make("mcp:seat-codex");
 
 const baseRegistry: HqRegistry = {
   agents: [
@@ -97,14 +102,61 @@ const makeLayer = (
 ) => {
   const written: Array<ServerSettingsPatch> = [];
   let current: HqRegistry = registry;
+  const dispatched: Array<HqDispatchInput> = [];
+  const cancellations: Array<HqCancelInput> = [];
+  // A HqDispatchService stub: records each dispatch/cancel and simulates the NC1
+  // approve→running transition and the cancellation record. Child ids are assignee-scoped
+  // (server:hq-dispatch:<task>:<agent>) to match the real derivation. Never spawns a real thread.
+  const dispatchStub = Layer.succeed(HqDispatchService, {
+    dispatchTask: (input: HqDispatchInput) =>
+      Effect.sync(() => {
+        const childThreadId = ThreadId.make(
+          `server:hq-dispatch:${input.task.id}:${input.agent.key}`,
+        );
+        // Model the real service's hasReceipt idempotency: a repeat dispatch of the same
+        // (task, assignee) derives the same child and does not spawn a second thread.
+        const repeat = dispatched.some(
+          (prior) => prior.task.id === input.task.id && prior.agent.key === input.agent.key,
+        );
+        if (!repeat) dispatched.push(input);
+        let base = current;
+        if (input.task.status === "proposed") {
+          base = hqRegistrySetTaskStatus(base, input.task.id, "approved", { at: 0 });
+        }
+        const moved = hqRegistrySetTaskStatus(base, input.task.id, "running", {
+          providerRef: String(childThreadId),
+          at: 0,
+        });
+        written.push({ hqRegistry: moved } as unknown as ServerSettingsPatch);
+        current = moved;
+        return {
+          childThreadId,
+          runId: RunId.make(`run-${input.task.id}`),
+          worktreePath: null,
+          branch: null,
+        };
+      }),
+    cancel: (input: HqCancelInput) =>
+      Effect.sync(() => {
+        cancellations.push(input);
+        return {
+          childThreadId: ThreadId.make(`server:hq-dispatch:${input.task.id}:${input.agent.key}`),
+          terminated: true,
+        };
+      }),
+  });
   return {
     written,
+    dispatched,
+    cancellations,
     layer: Layer.mergeAll(
       Layer.succeed(ClaudeMemClient, memory),
       ThreadCommandExecutor.layer,
+      dispatchStub,
       Layer.succeed(McpInvocationContext.McpInvocationContext, {
         environmentId,
         requestNamespace: "provider:hq",
+        projectId: ProjectId.make("project:hq"),
         thread: {
           threadId: callerThread,
           providerSessionId: "provider:hq",
@@ -118,7 +170,7 @@ const makeLayer = (
         getThreadShell: () => Effect.succeed(liveThreadShell(callerThread)),
       }),
       Layer.mock(Settings.ServerSettingsService)({
-        getSettings: Effect.succeed({ hqRegistry: current } as unknown as ServerSettings),
+        getSettings: Effect.sync(() => ({ hqRegistry: current }) as unknown as ServerSettings),
         updateSettings: (patch: ServerSettingsPatch) =>
           Effect.sync(() => {
             written.push(patch);
@@ -386,6 +438,67 @@ const taskFixture = (overrides: Partial<HqRegistry["tasks"][number]>): HqRegistr
   ],
 });
 
+// A third seat, "codex", who is a member of g1 but neither its moderator (dsh) nor the owner of
+// the task under test — used to prove a non-moderator non-owner may not move a foreign task.
+const codexMemberFixture = (): HqRegistry => ({
+  ...baseRegistry,
+  agents: [
+    baseRegistry.agents[0]!,
+    baseRegistry.agents[1]!,
+    {
+      key: "codex",
+      name: "Codex",
+      shortName: "Codex",
+      seatThreadId: CODEX_SEAT,
+      model: "codex",
+      color: "#10a37f",
+    },
+  ],
+  rooms: [
+    {
+      ...baseRegistry.rooms[0]!,
+      memberKeys: ["dsh", "codex"],
+    } as (typeof baseRegistry.rooms)[number],
+  ],
+  tasks: [
+    {
+      id: "tk-1",
+      roomId: "g1",
+      agentKey: "claude",
+      title: "probe branch",
+      branch: "feat/task-1",
+      status: "approved",
+    },
+  ],
+});
+
+// g2 is moderated by claude; dsh (g1's moderator) must not reach into it.
+const crossRoomFixture = (): HqRegistry => ({
+  ...baseRegistry,
+  rooms: [
+    baseRegistry.rooms[0]!,
+    {
+      id: "g2",
+      kind: "group",
+      name: "Group Two",
+      threadId: ThreadId.make("mcp:room-g2"),
+      memberKeys: ["claude"],
+      ownerKey: "claude",
+      observerKeys: [],
+    },
+  ],
+  tasks: [
+    {
+      id: "tk-1",
+      roomId: "g2",
+      agentKey: "claude",
+      title: "g2 task",
+      branch: "feat/g2-1",
+      status: "approved",
+    },
+  ],
+});
+
 it.effect("a seat dispatches its own task into running and the ledger records it", () =>
   Effect.gen(function* () {
     const { layer, written } = makeLayer(taskFixture({}), DSH_SEAT);
@@ -420,7 +533,7 @@ it.effect("a seat dispatches its own task into running and the ledger records it
 
 it.effect("foreign tasks, observer rooms and illegal moves are refused without writes", () =>
   Effect.gen(function* () {
-    const { layer, written } = makeLayer(taskFixture({ agentKey: "claude" }), DSH_SEAT);
+    const foreign = makeLayer(codexMemberFixture(), CODEX_SEAT);
     yield* Effect.gen(function* () {
       const toolkit = yield* HqToolkit;
       const call = (params: Parameters<typeof toolkit.handle<"t3_hq_task_update">>[1]) =>
@@ -433,10 +546,10 @@ it.effect("foreign tasks, observer rooms and illegal moves are refused without w
         yield* call({ environmentId, taskId: "tk-1", status: "running", providerRef: "x" }),
       ).toMatchObject({
         accepted: false,
-        reason: "only the owning seat may move its task",
+        reason: "only the owning seat or the room moderator may move this task",
       });
-    }).pipe(provideHq(layer));
-    expect(written).toHaveLength(0);
+    }).pipe(provideHq(foreign.layer));
+    expect(foreign.written).toHaveLength(0);
 
     const observer = makeLayer(taskFixture({ agentKey: "claude" }), CLAUDE_SEAT);
     yield* Effect.gen(function* () {
@@ -471,6 +584,509 @@ it.effect("foreign tasks, observer rooms and illegal moves are refused without w
       });
     }).pipe(provideHq(done.layer));
     expect(done.written).toHaveLength(0);
+  }),
+);
+
+it.effect("a moderator moves another member's task into running (AC-19)", () =>
+  Effect.gen(function* () {
+    // DSH moderates g1; the task is owned by claude. The moderator may still move it.
+    const { layer, written } = makeLayer(taskFixture({ agentKey: "claude" }), DSH_SEAT);
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const call = (params: Parameters<typeof toolkit.handle<"t3_hq_task_update">>[1]) =>
+        toolkit.handle("t3_hq_task_update", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(
+        yield* call({ environmentId, taskId: "tk-1", status: "running", providerRef: "mcp:d-2" }),
+      ).toMatchObject({
+        accepted: true,
+        agentKey: "dsh",
+        taskId: "tk-1",
+        status: "running",
+      });
+      expect(written).toHaveLength(1);
+      const stored = (written[0] as { hqRegistry: HqRegistry }).hqRegistry;
+      expect(stored.tasks[0]).toMatchObject({
+        id: "tk-1",
+        status: "running",
+        providerRef: "mcp:d-2",
+      });
+    }).pipe(provideHq(layer));
+  }),
+);
+
+it.effect("a moderator may not move a task in a room it does not moderate (AC-19)", () =>
+  Effect.gen(function* () {
+    // dsh moderates g1, but tk-1 lives in g2 (moderated by claude) — refused, no write.
+    const { layer, written } = makeLayer(crossRoomFixture(), DSH_SEAT);
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const call = (params: Parameters<typeof toolkit.handle<"t3_hq_task_update">>[1]) =>
+        toolkit.handle("t3_hq_task_update", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(
+        yield* call({ environmentId, taskId: "tk-1", status: "running", providerRef: "x" }),
+      ).toMatchObject({
+        accepted: false,
+        reason: "only the owning seat or the room moderator may move this task",
+      });
+    }).pipe(provideHq(layer));
+    expect(written).toHaveLength(0);
+  }),
+);
+
+const cycleTask = (id: string, dependsOn?: ReadonlyArray<string>): HqTaskSetting => ({
+  id,
+  title: id,
+  roomId: "g1",
+  status: "proposed",
+  ...(dependsOn === undefined ? {} : { dependsOn }),
+});
+
+it("wouldCreateCycle catches self, two- and three-task cycles and lets a DAG through (AC-22)", () => {
+  // A -> A (self dependency).
+  expect(HqHandlers.wouldCreateCycle([], { id: "A", dependsOn: ["A"] })).toBe(true);
+  // A -> B -> A (two-task cycle).
+  expect(HqHandlers.wouldCreateCycle([cycleTask("B", ["A"])], { id: "A", dependsOn: ["B"] })).toBe(
+    true,
+  );
+  // A -> B -> C -> A (three-task cycle).
+  expect(
+    HqHandlers.wouldCreateCycle([cycleTask("B", ["C"]), cycleTask("C", ["A"])], {
+      id: "A",
+      dependsOn: ["B"],
+    }),
+  ).toBe(true);
+  // A -> B -> C with no back edge: a DAG, not a cycle.
+  expect(
+    HqHandlers.wouldCreateCycle([cycleTask("B", ["C"]), cycleTask("C")], {
+      id: "A",
+      dependsOn: ["B"],
+    }),
+  ).toBe(false);
+});
+
+it.effect("the moderator creates a decomposed task card and subtasks hang off the main task", () =>
+  Effect.gen(function* () {
+    const { layer, written } = makeLayer(baseRegistry, DSH_SEAT);
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const call = (params: Parameters<typeof toolkit.handle<"t3_hq_task_create">>[1]) =>
+        toolkit.handle("t3_hq_task_create", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      const result = yield* call({
+        environmentId,
+        roomId: "g1",
+        title: "Ship the report",
+        body: "assemble it",
+        subtasks: [
+          { title: "draft", agentKey: "dsh", reason: "writes well" },
+          { title: "review", agentKey: "claude", reason: "sharp eye" },
+        ],
+      });
+      expect(result).toMatchObject({
+        accepted: true,
+        agentKey: "dsh",
+        roomId: "g1",
+        status: "proposed",
+      });
+      expect(written).toHaveLength(1);
+      const stored = (written[0] as { hqRegistry: HqRegistry }).hqRegistry;
+      // The main task plus its two subtasks.
+      expect(stored.tasks).toHaveLength(3);
+      const mainId = stored.tasks.find((task) => task.title === "Ship the report")?.id;
+      expect(stored.tasks.find((task) => task.title === "Ship the report")).toMatchObject({
+        status: "proposed",
+        dispatchOrigin: "moderator",
+        createdBy: "dsh",
+      });
+      const subs = stored.tasks.filter((task) => task.title !== "Ship the report");
+      expect(subs.map((task) => task.dependsOn)).toEqual([[mainId], [mainId]]);
+      // The decomposition card is posted by the moderator and names each assignee + reason.
+      const card = (stored.messages ?? []).find((message) => message.id === `card-${mainId}`);
+      expect(card).toMatchObject({ kind: "task" });
+      expect(card?.body).toContain("Decomposition: Ship the report");
+      expect(card?.body).toContain("- draft -> dsh (writes well)");
+      expect(card?.mentions).toEqual(expect.arrayContaining(["dsh", "claude"]));
+    }).pipe(provideHq(layer));
+  }),
+);
+
+it.effect("a decomposition card with fewer than two subtasks is refused", () =>
+  Effect.gen(function* () {
+    const { layer, written } = makeLayer(baseRegistry, DSH_SEAT);
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const call = (params: Parameters<typeof toolkit.handle<"t3_hq_task_create">>[1]) =>
+        toolkit.handle("t3_hq_task_create", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(
+        yield* call({
+          environmentId,
+          roomId: "g1",
+          title: "Lonely",
+          subtasks: [{ title: "only", agentKey: "dsh" }],
+        }),
+      ).toMatchObject({
+        accepted: false,
+        reason: "a decomposition card needs at least 2 subtasks",
+      });
+    }).pipe(provideHq(layer));
+    expect(written).toHaveLength(0);
+  }),
+);
+
+it.effect("only the room moderator may create tasks", () =>
+  Effect.gen(function* () {
+    // claude is a seat but not g1's moderator (dsh is).
+    const { layer, written } = makeLayer(baseRegistry, CLAUDE_SEAT);
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const call = (params: Parameters<typeof toolkit.handle<"t3_hq_task_create">>[1]) =>
+        toolkit.handle("t3_hq_task_create", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(
+        yield* call({
+          environmentId,
+          roomId: "g1",
+          title: "Sneaky",
+          subtasks: [{ title: "a" }, { title: "b" }],
+        }),
+      ).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("is not the moderator of Group One"),
+      });
+    }).pipe(provideHq(layer));
+    expect(written).toHaveLength(0);
+  }),
+);
+
+it.effect("task_create without an HQ seat is refused (AC-18)", () =>
+  Effect.gen(function* () {
+    const { layer, written } = makeLayer(baseRegistry, ThreadId.make("mcp:plain-thread"));
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const call = (params: Parameters<typeof toolkit.handle<"t3_hq_task_create">>[1]) =>
+        toolkit.handle("t3_hq_task_create", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(yield* call({ environmentId, roomId: "g1", title: "Ghost" })).toMatchObject({
+        accepted: false,
+        reason: "caller thread is not an HQ seat",
+      });
+    }).pipe(provideHq(layer));
+    expect(written).toHaveLength(0);
+  }),
+);
+
+it.effect("dispatch refuses a task whose dependency is not done (AC-04)", () =>
+  Effect.gen(function* () {
+    const blocked: HqRegistry = {
+      ...baseRegistry,
+      tasks: [
+        { id: "tk-dep", roomId: "g1", agentKey: "dsh", title: "blocker", status: "running" },
+        {
+          id: "tk-1",
+          roomId: "g1",
+          agentKey: "dsh",
+          title: "dependent",
+          status: "proposed",
+          dependsOn: ["tk-dep"],
+        },
+      ],
+    };
+    const { layer, written, dispatched } = makeLayer(blocked, DSH_SEAT);
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const call = (params: Parameters<typeof toolkit.handle<"t3_hq_dispatch">>[1]) =>
+        toolkit.handle("t3_hq_dispatch", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(yield* call({ environmentId, taskId: "tk-1" })).toMatchObject({
+        accepted: false,
+        reason: "cannot dispatch dependent: dependency tk-dep is not done",
+      });
+    }).pipe(provideHq(layer));
+    expect(written).toHaveLength(0);
+    expect(dispatched).toHaveLength(0);
+  }),
+);
+
+it.effect("a muted assignee is refused dispatch until its mute is retracted (AC-20)", () =>
+  Effect.gen(function* () {
+    const { layer, dispatched } = makeLayer(
+      taskFixture({ agentKey: "claude", status: "proposed" }),
+      DSH_SEAT,
+    );
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const post = (params: Parameters<typeof toolkit.handle<"t3_hq_post">>[1]) =>
+        toolkit.handle("t3_hq_post", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      const dispatch = (params: Parameters<typeof toolkit.handle<"t3_hq_dispatch">>[1]) =>
+        toolkit.handle("t3_hq_dispatch", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      // The moderator mutes claude; dispatching claude's task is refused.
+      expect(
+        yield* post({
+          environmentId,
+          roomId: "g1",
+          body: "cooling off",
+          action: "mute",
+          targetKey: "claude",
+        }),
+      ).toMatchObject({ accepted: true, action: "mute", targetKey: "claude" });
+      expect(yield* dispatch({ environmentId, taskId: "tk-1" })).toMatchObject({
+        accepted: false,
+        reason: "cannot dispatch probe branch: claude is muted in Group One",
+      });
+      expect(dispatched).toHaveLength(0);
+      // Retracting the mute reopens the dispatch path.
+      expect(
+        yield* post({
+          environmentId,
+          roomId: "g1",
+          body: "back in",
+          action: "retract",
+          targetKey: "claude",
+        }),
+      ).toMatchObject({ accepted: true, action: "retract", targetKey: "claude" });
+      expect(yield* dispatch({ environmentId, taskId: "tk-1" })).toMatchObject({
+        accepted: true,
+        status: "running",
+      });
+      expect(dispatched).toHaveLength(1);
+    }).pipe(provideHq(layer));
+  }),
+);
+
+it.effect("only the room moderator or the owner may dispatch (access)", () =>
+  Effect.gen(function* () {
+    // codex is a g1 member but neither its moderator (dsh) nor the task owner (claude).
+    const { layer, written, dispatched } = makeLayer(codexMemberFixture(), CODEX_SEAT);
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const call = (params: Parameters<typeof toolkit.handle<"t3_hq_dispatch">>[1]) =>
+        toolkit.handle("t3_hq_dispatch", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(yield* call({ environmentId, taskId: "tk-1" })).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("may not dispatch"),
+      });
+    }).pipe(provideHq(layer));
+    expect(written).toHaveLength(0);
+    expect(dispatched).toHaveLength(0);
+  }),
+);
+
+it.effect("a proposed task dispatches into running (NC1)", () =>
+  Effect.gen(function* () {
+    const { layer, written, dispatched } = makeLayer(
+      taskFixture({ agentKey: "claude", status: "proposed" }),
+      DSH_SEAT,
+    );
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const call = (params: Parameters<typeof toolkit.handle<"t3_hq_dispatch">>[1]) =>
+        toolkit.handle("t3_hq_dispatch", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(yield* call({ environmentId, taskId: "tk-1" })).toMatchObject({
+        accepted: true,
+        taskId: "tk-1",
+        status: "running",
+        providerRef: "server:hq-dispatch:tk-1:claude",
+      });
+    }).pipe(provideHq(layer));
+    expect(written).toHaveLength(1);
+    expect(dispatched).toHaveLength(1);
+    const stored = (written[0] as { hqRegistry: HqRegistry }).hqRegistry;
+    expect(stored.tasks[0]).toMatchObject({ id: "tk-1", status: "running" });
+  }),
+);
+
+it.effect(
+  "reassigning a running task cancels the old thread and re-dispatches to the new assignee (AC-06)",
+  () =>
+    Effect.gen(function* () {
+      const { layer, written, dispatched, cancellations } = makeLayer(
+        taskFixture({
+          agentKey: "claude",
+          status: "running",
+          providerRef: "server:hq-dispatch:tk-1:claude",
+        }),
+        DSH_SEAT,
+      );
+      yield* Effect.gen(function* () {
+        const toolkit = yield* HqToolkit;
+        const call = (params: Parameters<typeof toolkit.handle<"t3_hq_task_update">>[1]) =>
+          toolkit.handle("t3_hq_task_update", params).pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((parts) => parts.at(-1)?.result),
+          );
+        expect(yield* call({ environmentId, taskId: "tk-1", agentKey: "dsh" })).toMatchObject({
+          accepted: true,
+          taskId: "tk-1",
+          status: "running",
+          reassignedTo: "dsh",
+          providerRef: "server:hq-dispatch:tk-1:dsh",
+        });
+      }).pipe(provideHq(layer));
+      // The prior assignee's thread is cancelled (termination record, no orphan) and exactly one new
+      // dispatch goes out to the new assignee with a fresh assignee-scoped child id.
+      expect(cancellations).toHaveLength(1);
+      expect(cancellations[0]?.agent.key).toBe("claude");
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.agent.key).toBe("dsh");
+      // The registry task carries the new owner + status. The fresh assignee-scoped child id is asserted
+      // on the result above (providerRef: "...:dsh") — matching the NC1 test, which also checks the child id
+      // on the result rather than the stub-updated registry field.
+      const last = written[written.length - 1] as { hqRegistry: HqRegistry };
+      expect(last.hqRegistry.tasks[0]).toMatchObject({
+        id: "tk-1",
+        agentKey: "dsh",
+        status: "running",
+      });
+    }),
+);
+
+it.effect("reassigning a non-running task swaps the owner and never dispatches (AC-06)", () =>
+  Effect.gen(function* () {
+    const { layer, written, dispatched, cancellations } = makeLayer(
+      taskFixture({ agentKey: "claude", status: "proposed" }),
+      DSH_SEAT,
+    );
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const call = (params: Parameters<typeof toolkit.handle<"t3_hq_task_update">>[1]) =>
+        toolkit.handle("t3_hq_task_update", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(yield* call({ environmentId, taskId: "tk-1", agentKey: "dsh" })).toMatchObject({
+        accepted: true,
+        taskId: "tk-1",
+        status: "proposed",
+        reassignedTo: "dsh",
+      });
+    }).pipe(provideHq(layer));
+    expect(dispatched).toHaveLength(0);
+    expect(cancellations).toHaveLength(0);
+    const last = written[written.length - 1] as { hqRegistry: HqRegistry };
+    expect(last.hqRegistry.tasks[0]).toMatchObject({
+      id: "tk-1",
+      agentKey: "dsh",
+      status: "proposed",
+    });
+  }),
+);
+
+it.effect(
+  "a repeat dispatch of the same task and assignee never spawns a second thread (AC-03)",
+  () =>
+    Effect.gen(function* () {
+      const { layer, dispatched } = makeLayer(
+        taskFixture({ agentKey: "claude", status: "proposed" }),
+        DSH_SEAT,
+      );
+      yield* Effect.gen(function* () {
+        const toolkit = yield* HqToolkit;
+        const call = (params: Parameters<typeof toolkit.handle<"t3_hq_dispatch">>[1]) =>
+          toolkit.handle("t3_hq_dispatch", params).pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((parts) => parts.at(-1)?.result),
+          );
+        yield* call({ environmentId, taskId: "tk-1" });
+        yield* call({ environmentId, taskId: "tk-1" });
+      }).pipe(provideHq(layer));
+      // Deterministic, assignee-scoped derivation (no random nonce): the same (task, assignee) maps to
+      // one child id, so the repeat is replayed rather than spawned into a second thread.
+      expect(dispatched).toHaveLength(1);
+      expect(dispatched[0]?.agent.key).toBe("claude");
+    }),
+);
+
+it.effect("a status move with an unchanged agentKey never dispatches (AC-06 boundary)", () =>
+  Effect.gen(function* () {
+    const { layer, dispatched, cancellations } = makeLayer(
+      taskFixture({ agentKey: "claude", status: "running" }),
+      DSH_SEAT,
+    );
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const call = (params: Parameters<typeof toolkit.handle<"t3_hq_task_update">>[1]) =>
+        toolkit.handle("t3_hq_task_update", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      // agentKey is unchanged → not a reassign, so this is an ordinary status move with no dispatch.
+      expect(
+        yield* call({
+          environmentId,
+          taskId: "tk-1",
+          agentKey: "claude",
+          status: "done",
+          resultRef: "pr:9",
+        }),
+      ).toMatchObject({ accepted: true, taskId: "tk-1", status: "done" });
+    }).pipe(provideHq(layer));
+    expect(dispatched).toHaveLength(0);
+    expect(cancellations).toHaveLength(0);
+  }),
+);
+
+it.effect("a non-moderator non-owner may not reassign a foreign task (AC-19)", () =>
+  Effect.gen(function* () {
+    const { layer, dispatched, cancellations } = makeLayer(codexMemberFixture(), CODEX_SEAT);
+    yield* Effect.gen(function* () {
+      const toolkit = yield* HqToolkit;
+      const call = (params: Parameters<typeof toolkit.handle<"t3_hq_task_update">>[1]) =>
+        toolkit.handle("t3_hq_task_update", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      expect(yield* call({ environmentId, taskId: "tk-1", agentKey: "dsh" })).toMatchObject({
+        accepted: false,
+        reason: "only the owning seat or the room moderator may move this task",
+      });
+    }).pipe(provideHq(layer));
+    expect(dispatched).toHaveLength(0);
+    expect(cancellations).toHaveLength(0);
   }),
 );
 

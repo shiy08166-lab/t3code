@@ -32,6 +32,7 @@ import * as ClaudeMem from "./ClaudeMemClient.ts";
 import * as HqHandlers from "./handlers.ts";
 import { submitHqRegistryIntent } from "./registryIntents.ts";
 import { HqToolkit } from "./tools.ts";
+import { HqDispatchService } from "./dispatch.ts";
 
 const environmentId = EnvironmentId.make("environment:hq");
 const DSH_SEAT = ThreadId.make("mcp:seat-dsh");
@@ -162,6 +163,14 @@ const entryStack = <R, E, RX>(layer: Layer.Layer<R, E, RX>) =>
   McpToolAccess.HandlersLayer.layer(HqHandlers.layer).pipe(
     Layer.provideMerge(layer),
     Layer.provideMerge(hqServerLayer),
+    // The toolkit declares HqDispatchService; these lock tests never dispatch, so a stub that
+    // would die if called is enough to satisfy it.
+    Layer.provideMerge(
+      Layer.succeed(HqDispatchService, {
+        dispatchTask: () => Effect.die("dispatch is not expected in crossEntryLock tests"),
+        cancel: () => Effect.die("dispatch is not expected in crossEntryLock tests"),
+      }),
+    ),
   );
 
 const stored = (written: Array<ServerSettingsPatch>): HqRegistry =>

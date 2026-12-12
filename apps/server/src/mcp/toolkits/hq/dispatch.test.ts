@@ -220,7 +220,7 @@ describe("HQ headless dispatch lifecycle (Step 8, KD3)", () => {
       const harness = makeHarness({ registry: registryWith([task]) });
       const result = yield* run(harness, task);
 
-      const childThreadId = ThreadId.make("server:hq-dispatch:t1");
+      const childThreadId = ThreadId.make("server:hq-dispatch:t1:codex");
       expect(String(result.childThreadId)).toBe(String(childThreadId));
       expect(String(result.runId)).toBe(String(runIdFor(childThreadId)));
       expect(result.branch).toBe(`hq/${String(childThreadId)}`);
@@ -273,12 +273,12 @@ describe("HQ headless dispatch lifecycle (Step 8, KD3)", () => {
     Effect.gen(function* () {
       const task = mkTask("replay", {
         status: "running",
-        providerRef: "server:hq-dispatch:replay",
+        providerRef: "server:hq-dispatch:replay:codex",
       });
       const harness = makeHarness({ registry: registryWith([task]), receipt: true });
       const result = yield* run(harness, task);
 
-      expect(String(result.childThreadId)).toBe("server:hq-dispatch:replay");
+      expect(String(result.childThreadId)).toBe("server:hq-dispatch:replay:codex");
       expect(harness.dispatched.length).toBe(0);
       expect(harness.prepared.length).toBe(0);
       expect(harness.written.length).toBe(0);
@@ -317,7 +317,7 @@ describe("HQ headless dispatch lifecycle (Step 8, KD3)", () => {
 
       const persisted = harness.registry().tasks.find((t) => t.id === "prep")!;
       expect(persisted.status).toBe("failed");
-      expect(persisted.resultRef).toBe("server:hq-dispatch:prep");
+      expect(persisted.resultRef).toBe("server:hq-dispatch:prep:codex");
       const escalate = messagesOf(harness.registry()).find((m) => m.action === "escalate");
       expect(escalate).toBeDefined();
       expect(escalate!.attention).toBe(true);

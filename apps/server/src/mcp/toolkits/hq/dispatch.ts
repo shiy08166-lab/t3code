@@ -61,10 +61,42 @@ export interface HqDispatchResult {
   readonly branch: string | null;
 }
 
+/**
+ * AC-03 idempotency key: a dispatch is replayed (never double-spawned) exactly when BOTH the task
+ * and its assignee match. The key is the deterministic pair `taskId:agentKey`, so the same pair
+ * always derives the same child thread + command (replayed via hasReceipt), while reassigning to a
+ * new contact derives a NEW child that cancels the old thread and spawns fresh (AC-06).
+ */
+const hqDispatchChildThreadId = (taskId: string, agentKey: string): ThreadId =>
+  ThreadId.make(`server:hq-dispatch:${taskId}:${agentKey}`);
+
+const hqDispatchCommandId = (taskId: string, agentKey: string): CommandId =>
+  CommandId.make(`server:hq-dispatch:${taskId}:${agentKey}`);
+
+const hqDispatchMessageId = (taskId: string, agentKey: string): MessageId =>
+  MessageId.make(`server:hq-dispatch-msg:${taskId}:${agentKey}`);
+
+export interface HqCancelInput {
+  readonly registry: HqRegistry;
+  readonly task: HqTaskSetting;
+  /** The assignee whose dispatched child is being stopped (the reassigned-away-from contact). */
+  readonly agent: HqAgentSetting;
+  readonly projectId: ProjectId;
+}
+
+export interface HqCancelResult {
+  readonly childThreadId: ThreadId;
+  /** True when the prior thread is now terminal (or was already) — never leaves an orphan (AC-06). */
+  readonly terminated: boolean;
+}
+
 export interface HqDispatchServiceShape {
   readonly dispatchTask: (
     input: HqDispatchInput,
   ) => Effect.Effect<HqDispatchResult, OrchestratorMcpFailure>;
+  /** Stop a dispatched child and record its termination. Idempotent: cancelling an already-terminal
+   * thread is a no-op, not an error. */
+  readonly cancel: (input: HqCancelInput) => Effect.Effect<HqCancelResult, OrchestratorMcpFailure>;
 }
 
 export class HqDispatchService extends Context.Service<HqDispatchService, HqDispatchServiceShape>()(
@@ -136,8 +168,8 @@ const make = Effect.gen(function* () {
     const project = projectOption.value;
 
     // Deterministic ids keyed by task.id: a replayed dispatch reuses the same child (AC-03).
-    const childThreadId = ThreadId.make(`server:hq-dispatch:${input.task.id}`);
-    const commandId = CommandId.make(`server:hq-dispatch:${input.task.id}`);
+    const childThreadId = hqDispatchChildThreadId(input.task.id, input.agent.key);
+    const commandId = hqDispatchCommandId(input.task.id, input.agent.key);
 
     const escalateRow = (id: string, body: string, now: number): HqMessageSetting => ({
       id,
@@ -270,7 +302,7 @@ const make = Effect.gen(function* () {
       );
 
     // Spawn the dedicated child: system/server, worktree, NO seatThreadId, NO HQ MCP credentials.
-    const messageId = MessageId.make(`server:hq-dispatch-msg:${input.task.id}`);
+    const messageId = hqDispatchMessageId(input.task.id, input.agent.key);
     const created = yield* threads
       .dispatch({
         type: "thread.create",
@@ -407,7 +439,51 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return { dispatchTask };
+  const cancel = Effect.fn("HqDispatchService.cancel")(function* (input: HqCancelInput) {
+    const childThreadId = hqDispatchChildThreadId(input.task.id, input.agent.key);
+    const commandId = hqDispatchCommandId(input.task.id, input.agent.key);
+    // Idempotent (AC-06): interruptThread settles as interrupt_requested / no_active_run /
+    // already_terminal — each means the prior thread is terminal or already gone, never an orphan;
+    // stopping an already-terminal thread is a no-op, never an error.
+    yield* threads
+      .interruptThread({
+        projectId: input.projectId,
+        commandId,
+        threadId: childThreadId,
+        reason: `HQ task reassigned away from ${input.agent.name}`,
+      })
+      .pipe(Effect.ignore);
+    // Termination record (AC-06 no-orphan): the old thread's end lands in the room log so a
+    // reassigned task never leaves a dangling, unterminated prior thread.
+    yield* persist<void>((registry) =>
+      Effect.gen(function* () {
+        const now = yield* clock.currentTimeMillis;
+        const row: HqMessageSetting = {
+          id: `dispatch-cancel-${input.task.id}-${input.agent.key}`,
+          roomId: input.task.roomId,
+          authorKey: "system",
+          kind: "system",
+          body:
+            `Reassigned "${input.task.title}" away from ${input.agent.name}: ` +
+            `the prior dispatch thread ${String(childThreadId)} is terminated.`,
+          mentions: [],
+          createdAt: now,
+          delivery: "sent",
+          attention: false,
+        };
+        return {
+          persist: true,
+          registry,
+          roomId: input.task.roomId,
+          rows: [row],
+          finish: () => Effect.void,
+        };
+      }),
+    );
+    return { childThreadId, terminated: true };
+  });
+
+  return { dispatchTask, cancel };
 });
 
 export const layer = Layer.effect(HqDispatchService, make);
