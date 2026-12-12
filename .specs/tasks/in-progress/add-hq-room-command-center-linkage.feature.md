@@ -548,7 +548,7 @@ Wave 10 ─ [19]
 - **Verification**：HIGH → 单个对抗评审（阈值 4.0，拒收 5.0 幻觉分）。rubric：共享锁正确性 0.35 / typecheck 绿 0.25 / 跨入口并发测试含负向对照 0.25 / 无第二实例且无放宽类型 0.15。
 - **评审欠账（本轮补齐）**：Step 4（HIGH→Panel）、Step 6（MEDIUM）、Step 8（HIGH→Panel）因额度只做了最小实现 + 自审；基础段（Step 1–5）提交前补一次合并对抗评审。
 
-#### Step 4c — MCP 读路径 seat 门禁（R6 隔离补漏，用户已批准）
+#### Step 4c — MCP 读路径 seat 门禁（R6 隔离补漏，用户已批准） [DONE — d2ab213760]
 
 - **背景（核查实测）**：
   - `apps/server/src/mcp/McpHttpServer.ts:1391-1407` 把 `layerHqToolkit` 挂进 `layerTools`，:1421-1425 注释明确「Calls are never gated」→ 任何 MCP 客户端都能调用 HQ 工具。
@@ -569,7 +569,7 @@ Wave 10 ─ [19]
 - **本轮不做（用户决定）**：给派活子线程的 MCP 配置排除 HQ toolkit（纵深防御，留 phase-2）。
 - **残口显式接受（用户决定，评审 should-fix）**：`t3_hq_threads`（`handlers.ts:405-486` 全景视图）无 seat 门禁，非 seat（含 `server:hq-dispatch:*`）仍可枚举线程/seatAgentKey/roomId/标题（不含消息正文）；归入 Step 9 / phase-2，与「派活子线程排除 HQ toolkit」一并处理（届时补门禁或显式豁免），不在本步收口。
 
-#### Step 5 — Web 写路径收口（KD7 选项 A web 半，M8 部分，R1）
+#### Step 5 — Web 写路径收口（KD7 选项 A web 半，M8 部分，R1） [DONE — 7cd7c641c8，降级已记录：resetRegistry 保留 commitWhole 通道 + revision CAS]
 
 - **目标**：web 只发意图，零整份 registry commit；乐观 UI 保留。
 - **范围修订（Step 4 实测）**：Step 4 的 `HqRegistryIntent` 只覆盖 11 类命名写点；delivery/context 类写点仍走「整份 commit + 版本守卫」（`ws.ts` 的 `commitWholeRegistry`）。本步必须补齐这些 intent 以达成「零整份 commit」，或在 DoD 中显式记录接受降级。
@@ -769,7 +769,7 @@ Wave 10 ─ [19]
   - **审计行（AC-04/08/27 一勺可见）**：
     - [unit] Given dispatch 完成，When 审计行持久化，Then 含完整 scoped prompt + fallback 注记。
 
-#### Step 9 — MCP 工具扩展（M2/M3，KD6）
+#### Step 9 — MCP 工具扩展（M2/M3，KD6） [DONE — 6eb78cf444，9a+9b 含 reassign]
 
 - **目标**：主持人可建任务/派活/移动任意任务/禁言；依赖环拒绝；工具预算≤3 新增。
 - **产出**：`handlers.ts` + `tools.ts` 扩展；`handlers.test.ts`；`AgentContextBudget.test.ts` 更新。
