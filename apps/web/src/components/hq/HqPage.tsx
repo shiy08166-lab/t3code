@@ -3,14 +3,10 @@ import { useNavigate } from "@tanstack/react-router";
 import {
   hqAgentEnvironmentId,
   hqMessagesForRoom,
-  hqRegistryAppendMessage,
-  hqRegistryMarkRead,
-  hqRegistryRetractAction,
-  hqRegistrySetMessageDelivery,
   hqRoomModeratorKey,
   type HqJoinPolicy,
   type HqMessageSetting,
-  type HqRegistry,
+  type HqRegistryIntent,
 } from "@t3tools/contracts";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { msg } from "gt-react";
@@ -34,9 +30,6 @@ import {
   hqRegistryCreateGroup,
   hqRegistryOpenDirectRoom,
   hqRegistryRemoveRoom,
-  hqRegistryRestartRoomSession,
-  hqRegistryToEditable,
-  hqRegistryUpsertRoom,
   hqTasksForRoom,
   resolveHqRegistry,
   type HqAgent,
@@ -44,7 +37,7 @@ import {
   type HqRoom,
   type HqTask,
 } from "../../hq/registry";
-import { useUpdatePrimarySettings, usePrimarySettings } from "../../hooks/useSettings";
+import { useHqRegistryWrite } from "../../hooks/useHqRegistryWrite";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useNowSecond } from "../../hooks/useNowSecond";
 import { m } from "../../i18n/messages";
@@ -66,6 +59,7 @@ import { HqStreamPane } from "./HqStreamPane";
 const OFFLINE_COMPOSER_PLACEHOLDER = msg(
   "Connection interrupted. Sending is paused until the room is live again.",
 );
+const WRITE_FAILED_LABEL = msg("A contact or room change failed to save");
 const PINNED_ROOMS_STORAGE_KEY = "binturong.hq.pinnedRooms";
 
 function readPinnedRooms(): ReadonlySet<string> {
@@ -120,13 +114,14 @@ function HqRoomSessionPane({
   agent,
   environmentId,
   registry,
-  editable,
   onlineKeys,
   seatStates,
   draft,
   onDraftChange,
   onResync,
-  onCommit,
+  onIntent,
+  onMarkRead,
+  onRestartRoomSession,
   onOpenTask,
   detailsToggle,
   backToggle,
@@ -138,13 +133,15 @@ function HqRoomSessionPane({
   agent: HqAgent | undefined;
   environmentId: EnvironmentId | null;
   registry: HqRegistryView;
-  editable: HqRegistry;
   onlineKeys: ReadonlySet<string>;
   seatStates: Parameters<typeof typingAgentKeys>[1];
   draft: string;
   onDraftChange: (next: string) => void;
   onResync: () => void;
-  onCommit: (next: HqRegistry) => void;
+  /** Step 5: every registry write is one queued intent (see useHqRegistryWrite). */
+  onIntent: (intent: HqRegistryIntent) => void;
+  onMarkRead: (roomId: string, messageId: string) => void;
+  onRestartRoomSession: (roomId: string) => void;
   onOpenTask: (task: HqTask | undefined) => void;
   detailsToggle: ReactNode;
   backToggle: ReactNode;
@@ -162,11 +159,6 @@ function HqRoomSessionPane({
   const [sendError, setSendError] = useState<string | null>(null);
   const [followLatest, setFollowLatest] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const editableRef = useRef(editable);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the latest editable registry in step for the send and mark-read callbacks, which may fire again before the settings snapshot has propagated
-  useEffect(() => {
-    editableRef.current = editable;
-  }, [editable]);
 
   const rows = hqMessagesForRoom(registry.messages, room.id);
   const stream = mergeRoomStream(rows, timeline);
@@ -203,8 +195,8 @@ function HqRoomSessionPane({
     if (!streamVisible) return;
     const mark = nextReadMark(rows, registry.readMarks, room.id);
     if (mark === null) return;
-    onCommit(hqRegistryMarkRead(editableRef.current, room.id, mark));
-  }, [streamVisible, rows, registry.readMarks, room.id, onCommit]);
+    onMarkRead(room.id, mark);
+  }, [streamVisible, rows, registry.readMarks, room.id, onMarkRead]);
 
   const dispatchText = (text: string, rowId: string | undefined) => {
     if (!environmentId) return Promise.resolve();
@@ -228,11 +220,11 @@ function HqRoomSessionPane({
       .then((result) => {
         if (result._tag === "Failure") throw squashAtomCommandFailure(result);
         if (rowId !== undefined)
-          onCommit(hqRegistrySetMessageDelivery(editableRef.current, rowId, "sent"));
+          onIntent({ type: "setMessageDelivery", messageId: rowId, delivery: "sent" });
       })
       .catch((error: unknown) => {
         if (rowId !== undefined)
-          onCommit(hqRegistrySetMessageDelivery(editableRef.current, rowId, "failed"));
+          onIntent({ type: "setMessageDelivery", messageId: rowId, delivery: "failed" });
         setSendError(error instanceof Error ? error.message : String(error));
       })
       .finally(() => setSending(false));
@@ -251,7 +243,7 @@ function HqRoomSessionPane({
       now: Date.now(),
       id: randomUUID(),
     });
-    onCommit(hqRegistryAppendMessage(editableRef.current, row));
+    onIntent({ type: "postUserMessage", message: row });
     onDraftChange("");
     setFollowLatest(true);
     return dispatchText(text, row.id);
@@ -261,7 +253,7 @@ function HqRoomSessionPane({
     if (!environmentId || sending) return;
     setSending(true);
     setSendError(null);
-    onCommit(hqRegistrySetMessageDelivery(editableRef.current, row.id, "pending"));
+    onIntent({ type: "setMessageDelivery", messageId: row.id, delivery: "pending" });
     return dispatchText(row.body, row.id);
   };
 
@@ -285,7 +277,7 @@ function HqRoomSessionPane({
       health={health}
       recovery={recoverySnapshot}
       onResync={onResync}
-      onRestartSession={() => onCommit(hqRegistryRestartRoomSession(editableRef.current, room.id))}
+      onRestartSession={() => onRestartRoomSession(room.id)}
       offlineHint={offlineHint}
       typingKeys={typingInRoom}
       items={stream}
@@ -294,12 +286,8 @@ function HqRoomSessionPane({
       retractableIds={retractableIds}
       tasks={tasks}
       replyPreviewFor={replyPreviewFor}
-      onMarkAttentionRead={(row) =>
-        onCommit(hqRegistryMarkRead(editableRef.current, room.id, row.id))
-      }
-      onRetract={(row) =>
-        onCommit(hqRegistryRetractAction(editableRef.current, row.id, Date.now()))
-      }
+      onMarkAttentionRead={(row) => onMarkRead(room.id, row.id)}
+      onRetract={(row) => onIntent({ type: "retractAction", recordId: row.id, at: Date.now() })}
       onResend={resend}
       onOpenTask={onOpenTask}
       draft={draft}
@@ -330,10 +318,16 @@ export function HqPage({ roomId }: { roomId: string }) {
   const now = useNowSecond();
   const isDesktop = useMediaQuery("xl");
   const isTablet = useMediaQuery("md");
-  const savedRegistry = usePrimarySettings((settings) => settings.hqRegistry);
-  const updateSettings = useUpdatePrimarySettings();
-  const registry = resolveHqRegistry(savedRegistry);
-  const editable = hqRegistryToEditable(savedRegistry);
+  // Step 5: writes queue as intents (optimistic view + ordered send + streamChanges
+  // reconcile); the legacy whole-registry commit is only the explicit rollback mode.
+  const {
+    editable,
+    error: writeError,
+    submitIntent,
+    submitMarkRead,
+    submitRestartRoomSession,
+  } = useHqRegistryWrite(environmentId, { materializeBuiltIn: true });
+  const registry = resolveHqRegistry(editable);
   const room = registry.rooms.find((item) => item.id === roomId) ?? registry.rooms[0]!;
   const agent = hqDirectAgent(registry.agents, room);
   // A direct room's seat thread lives on the agent's bound machine; a group room's session is
@@ -352,7 +346,6 @@ export function HqPage({ roomId }: { roomId: string }) {
   const [mobileStream, setMobileStream] = useState(false);
   const [pinnedRoomIds, togglePin] = usePinnedRooms();
 
-  const commit = (next: HqRegistry) => void updateSettings({ hqRegistry: next });
   const resync = () => setResyncEpoch((current) => current + 1);
   const seatStates = useSeatThreadStates(
     registry.agents.map((item) => ({
@@ -374,14 +367,17 @@ export function HqPage({ roomId }: { roomId: string }) {
   const openDirectRoom = (agentKey: string) => {
     const contact = registry.agents.find((item) => item.key === agentKey);
     if (contact === undefined) return;
-    commit(hqRegistryOpenDirectRoom(editable, contact));
+    // Mint the direct room row locally, then queue it as one createRoom intent.
+    const next = hqRegistryOpenDirectRoom(editable, contact);
+    const created = next.rooms.find((item) => item.id === contact.key) ?? next.rooms.at(-1)!;
+    submitIntent({ type: "createRoom", room: created });
     setMobileStream(true);
     void navigate({ to: "/hq/$roomId", params: { roomId: contact.key } });
   };
   const createGroup = (memberKeys: readonly string[]) => {
     const next = hqRegistryCreateGroup(editable, memberKeys, "");
     const created = next.rooms.at(-1)!;
-    commit(next);
+    submitIntent({ type: "createRoom", room: created });
     setMobileStream(true);
     void navigate({ to: "/hq/$roomId", params: { roomId: created.id } });
   };
@@ -398,14 +394,13 @@ export function HqPage({ roomId }: { roomId: string }) {
     setMobileStream(true);
   };
   const leaveRoom = () => {
+    submitIntent({ type: "removeRoom", roomId: room.id });
     const next = hqRegistryRemoveRoom(editable, room.id);
-    commit(next);
     const fallback = next.rooms[0];
     if (fallback) void navigate({ to: "/hq/$roomId", params: { roomId: fallback.id } });
   };
   const setModerator = (agentKey: string | undefined) => {
-    const { moderator: _previous, ...rest } = editable;
-    commit(agentKey === undefined ? rest : { ...rest, moderator: { agentKey } });
+    submitIntent({ type: "setModerator", agentKey: agentKey ?? null });
   };
 
   const detailsToggle = (
@@ -449,19 +444,15 @@ export function HqPage({ roomId }: { roomId: string }) {
         setMobileStream(true);
       }}
       onOpenBranch={openTask}
-      onRetract={(record) => commit(hqRegistryRetractAction(editable, record.id, Date.now()))}
-      onRenameRoom={(name) => commit(hqRegistryUpsertRoom(editable, { ...room, name }))}
+      onRetract={(record) =>
+        submitIntent({ type: "retractAction", recordId: record.id, at: Date.now() })
+      }
+      onRenameRoom={(name) => submitIntent({ type: "renameRoom", roomId: room.id, name })}
       onSetRoomOwner={(agentKey) => {
         if (room.kind !== "group") return;
-        const { ownerKey: _owner, ...rest } = room;
-        commit(
-          hqRegistryUpsertRoom(
-            editable,
-            agentKey === undefined ? rest : { ...rest, ownerKey: agentKey },
-          ),
-        );
+        submitIntent({ type: "setRoomMembership", roomId: room.id, ownerKey: agentKey ?? null });
       }}
-      onSetJoinPolicy={(policy: HqJoinPolicy) => commit({ ...editable, joinPolicy: policy })}
+      onSetJoinPolicy={(policy: HqJoinPolicy) => submitIntent({ type: "setJoinPolicy", policy })}
       onLeaveRoom={leaveRoom}
     />
   );
@@ -469,6 +460,15 @@ export function HqPage({ roomId }: { roomId: string }) {
   return (
     <div className="flex h-full min-h-0 w-full flex-col bg-background" data-hq-page>
       {isElectron ? <WorkspacePageHeader electron /> : null}
+      {writeError !== null ? (
+        <div
+          role="alert"
+          data-hq-write-error
+          className="border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive"
+        >
+          {WRITE_FAILED_LABEL}: {writeError}
+        </div>
+      ) : null}
       <div className="flex min-h-0 flex-1">
         <aside
           className={cn(
@@ -492,8 +492,8 @@ export function HqPage({ roomId }: { roomId: string }) {
               <HqManageSection
                 registry={registry}
                 onSetModerator={setModerator}
-                onSetJoinPolicy={(policy) => commit({ ...editable, joinPolicy: policy })}
-                onSetWhitelist={(keys) => commit({ ...editable, whitelist: keys })}
+                onSetJoinPolicy={(policy) => submitIntent({ type: "setJoinPolicy", policy })}
+                onSetWhitelist={(keys) => submitIntent({ type: "setWhitelist", keys })}
               />
             }
             now={now}
@@ -509,13 +509,16 @@ export function HqPage({ roomId }: { roomId: string }) {
             agent={agent}
             environmentId={sessionEnvironmentId}
             registry={registry}
-            editable={editable}
             onlineKeys={onlineKeys}
             seatStates={seatStates}
             draft={draft}
             onDraftChange={setDraft}
             onResync={resync}
-            onCommit={commit}
+            onIntent={submitIntent}
+            onMarkRead={(markRoomId, messageId) =>
+              submitMarkRead({ roomId: markRoomId, messageId, at: Date.now() })
+            }
+            onRestartRoomSession={submitRestartRoomSession}
             onOpenTask={openTask}
             onOpenPanorama={() => void navigate({ to: "/hq/panorama" })}
             detailsToggle={detailsToggle}

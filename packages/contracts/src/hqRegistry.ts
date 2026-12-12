@@ -706,9 +706,9 @@ export function hqRegistryAppendMessage(
 }
 
 /**
- * Append one internal message, keeping the bus inside a single identity. Traffic is
- * dropped (registry unchanged) unless the sender is an instance of the owning identity
- * and, for a directed message, the recipient is another instance of the same identity.
+ * Append one internal message; dropped (registry unchanged) unless the sender is an
+ * instance of the owning identity and, for a directed message, the recipient is another
+ * instance of the same identity. A repeated id is a no-op (same replay guard as appendMessage).
  */
 export function hqRegistryAppendInternalMessage(
   registry: HqRegistry,
@@ -720,7 +720,9 @@ export function hqRegistryAppendInternalMessage(
     const to = registry.contexts.find((context) => context.id === message.toContextId);
     if (!to || to.agentKey !== message.agentKey) return registry;
   }
-  return { ...registry, internalMessages: [...registry.internalMessages, message] };
+  const rows = registry.internalMessages ?? [];
+  if (rows.some((row) => row.id === message.id)) return registry;
+  return { ...registry, internalMessages: [...rows, message] };
 }
 
 /** The rows beyond the per-room cap, oldest first. The caller archives them first. */
@@ -1079,6 +1081,50 @@ export const HqRegistryIntent = Schema.Union([
     recordId: TrimmedNonEmptyString,
     at: Schema.Number,
   }),
+  Schema.Struct({
+    type: Schema.Literal("setMessageDelivery"),
+    messageId: TrimmedNonEmptyString,
+    delivery: HqMessageDelivery,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("appendInternalMessage"),
+    message: HqInternalMessageSetting,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("clearInternalMessages"),
+    agentKey: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({ type: Schema.Literal("upsertContext"), context: HqContextSetting }),
+  Schema.Struct({
+    type: Schema.Literal("setContextStatus"),
+    contextId: TrimmedNonEmptyString,
+    status: HqContextStatus,
+  }),
+  Schema.Struct({ type: Schema.Literal("removeContext"), contextId: TrimmedNonEmptyString }),
+  Schema.Struct({ type: Schema.Literal("removeRoom"), roomId: TrimmedNonEmptyString }),
+  Schema.Struct({
+    type: Schema.Literal("setRoomParent"),
+    roomId: TrimmedNonEmptyString,
+    parentRoomId: Schema.NullOr(TrimmedNonEmptyString),
+  }),
+  Schema.Struct({ type: Schema.Literal("restartRoomSession"), roomId: TrimmedNonEmptyString }),
+  Schema.Struct({ type: Schema.Literal("removeTask"), taskId: TrimmedNonEmptyString }),
+  Schema.Struct({
+    type: Schema.Literal("requestRoomMembership"),
+    request: HqMembershipRequestSetting,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("decideRoomMembership"),
+    requestId: TrimmedNonEmptyString,
+    state: Schema.Literals(["approved", "rejected"]),
+    at: Schema.Number,
+  }),
+  Schema.Struct({ type: Schema.Literal("setJoinPolicy"), policy: HqJoinPolicy }),
+  Schema.Struct({
+    type: Schema.Literal("setWhitelist"),
+    keys: Schema.Array(TrimmedNonEmptyString),
+  }),
+  Schema.Struct({ type: Schema.Literal("resetRegistry") }),
 ]);
 export type HqRegistryIntent = typeof HqRegistryIntent.Type;
 
@@ -1097,5 +1143,11 @@ export const HqMarkReadInput = Schema.Struct({
 });
 export type HqMarkReadInput = typeof HqMarkReadInput.Type;
 
-export const HqMarkReadResult = Schema.Struct({ accepted: Schema.Boolean });
+/** Result of the markRead RPC: accepted plus the monotonic write revision it landed at.
+ *  The revision is optional so responses from servers older than the intent path still
+ *  decode; the client then treats the mark as delivered without a revision claim. */
+export const HqMarkReadResult = Schema.Struct({
+  accepted: Schema.Boolean,
+  revision: Schema.optionalKey(Schema.Number),
+});
 export type HqMarkReadResult = typeof HqMarkReadResult.Type;

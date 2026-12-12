@@ -5,6 +5,7 @@ import {
   HqRegistry,
   HqRegistryIntent,
   ThreadId,
+  type HqInternalMessageSetting,
   type HqMessageSetting,
   type HqRegistry as HqRegistryType,
   type HqTaskSetting,
@@ -204,7 +205,7 @@ it.effect("markRead is latest-wins and returns no whole-registry payload", () =>
     });
     yield* Effect.gen(function* () {
       const older = yield* markHqRegistryRead({ roomId: "g1", messageId: "m50", at: 50 });
-      expect(older).toEqual({ accepted: true });
+      expect(older).toEqual({ accepted: true, revision: 1 });
       yield* markHqRegistryRead({ roomId: "g1", messageId: "m200", at: 200 });
       yield* markHqRegistryRead({ roomId: "g1", messageId: "m150", at: 150 });
     }).pipe(Effect.provide(Layer.mergeAll(layer, hqServerLayer)));
@@ -299,3 +300,73 @@ it("the write funnel RPCs require the orchestration operate scope", () => {
   );
   expect(RPC_REQUIRED_SCOPES[HQ_REGISTRY_WS_METHODS.markRead]).toBe(AuthOrchestrationOperateScope);
 });
+
+it.effect("resetRegistry keeps the write revision monotonic across the wipe", () =>
+  Effect.gen(function* () {
+    const { written, layer } = lazyRegistryLayer(baseRegistry);
+    yield* Effect.gen(function* () {
+      yield* submitHqRegistryIntent({ type: "postUserMessage", message: roomRow("msg-pre") });
+      yield* submitHqRegistryIntent({ type: "resetRegistry" });
+      yield* submitHqRegistryIntent({
+        type: "addAgent",
+        agent: {
+          key: "eve",
+          name: "Eve",
+          shortName: "Eve",
+          seatThreadId: ThreadId.make("mcp:seat-eve"),
+          model: "m",
+          color: "#222222",
+        },
+      });
+    }).pipe(Effect.provide(Layer.mergeAll(layer, hqServerLayer)));
+    // Every write bumps once — reset's carried-over revision keeps the next write at +1 (R11).
+    expect(
+      written.map((patch) => (patch as { hqRegistry: HqRegistryType }).hqRegistry.revision),
+    ).toEqual([1, 2, 3]);
+    const registry = stored(written);
+    // The wipe cleared the pre-reset rows; only the post-reset write landed on the empty base.
+    expect((registry.messages ?? []).map((message) => message.id)).toEqual([]);
+    expect(registry.agents.map((agent) => agent.key)).toEqual(["eve"]);
+    expect(registry.revision).toBe(3);
+  }),
+);
+
+it.effect("markRead answers {accepted, revision} only, and the revision advances", () =>
+  Effect.gen(function* () {
+    const { layer, written } = lazyRegistryLayer(baseRegistry);
+    yield* Effect.gen(function* () {
+      const first = yield* markHqRegistryRead({ roomId: "g1", messageId: "m1", at: 1 });
+      expect(first).toEqual({ accepted: true, revision: 1 });
+      const second = yield* markHqRegistryRead({ roomId: "g1", messageId: "m2", at: 2 });
+      expect(second).toEqual({ accepted: true, revision: 2 });
+    }).pipe(Effect.provide(Layer.mergeAll(layer, hqServerLayer)));
+    expect(written).toHaveLength(2);
+  }),
+);
+
+it.effect("appendInternalMessage with a repeated id is a no-op", () =>
+  Effect.gen(function* () {
+    // The internal bus only carries traffic between live instances of one identity, so the
+    // fixture needs the sender context to exist before the first append lands.
+    const { written, layer } = lazyRegistryLayer({
+      ...baseRegistry,
+      contexts: [
+        { id: "ctx-1", agentKey: "dsh", threadId: ThreadId.make("mcp:ctx-1"), status: "idle" },
+      ],
+    });
+    const message: HqInternalMessageSetting = {
+      id: "im-1",
+      agentKey: "dsh",
+      fromContextId: "ctx-1",
+      kind: "message",
+      body: "hello",
+      ts: 1_000,
+    };
+    yield* Effect.gen(function* () {
+      yield* submitHqRegistryIntent({ type: "appendInternalMessage", message });
+      yield* submitHqRegistryIntent({ type: "appendInternalMessage", message });
+    }).pipe(Effect.provide(Layer.mergeAll(layer, hqServerLayer)));
+    expect(stored(written).internalMessages).toHaveLength(1);
+    expect(stored(written).internalMessages[0]?.id).toBe("im-1");
+  }),
+);

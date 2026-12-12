@@ -1,13 +1,18 @@
 import {
   HQ_TASK_TRANSITIONS,
   hqRegistryAddAgent,
+  hqRegistryAppendInternalMessage,
+  hqRegistryDecideRoomMembershipWithEvent,
   hqRegistryMarkReadAt,
   hqRegistryRemoveAgent,
+  hqRegistryRequestRoomMembership,
   hqRegistryRetractAction,
+  hqRegistrySetMessageDelivery,
   hqRegistrySetTaskStatus,
   hqRegistryUpsertAgent,
   hqRegistryUpsertRoom,
   hqRegistryUpsertTask,
+  ThreadId,
   type HqMarkReadInput,
   type HqMarkReadResult,
   type HqMessageSetting,
@@ -16,6 +21,8 @@ import {
   type HqRegistryIntentResult,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeCrypto from "node:crypto";
 
 import { invalidRequest, persistRegistryChange, type HqRegistryChange } from "./registryWrite.ts";
 
@@ -151,6 +158,102 @@ const applyIntent = (
         ),
       );
     }
+    case "setMessageDelivery": {
+      const record = registry.messages?.find((row) => row.id === intent.messageId);
+      return Effect.succeed(
+        intentPlan(
+          hqRegistrySetMessageDelivery(registry, intent.messageId, intent.delivery),
+          record?.roomId ?? "",
+        ),
+      );
+    }
+    case "appendInternalMessage":
+      return Effect.succeed(
+        intentPlan(hqRegistryAppendInternalMessage(registry, intent.message), ""),
+      );
+    case "clearInternalMessages":
+      return Effect.succeed(
+        intentPlan(hqClearInternalMessages(registry, intent.agentKey), intent.agentKey),
+      );
+    case "upsertContext":
+      return Effect.succeed(
+        intentPlan(hqUpsertContext(registry, intent.context), intent.context.roomId ?? ""),
+      );
+    case "setContextStatus":
+      return Effect.succeed(
+        intentPlan(
+          hqSetContextStatus(registry, intent.contextId, intent.status),
+          registry.contexts.find((context) => context.id === intent.contextId)?.roomId ?? "",
+        ),
+      );
+    case "removeContext":
+      return Effect.succeed(
+        intentPlan(
+          hqRemoveContext(registry, intent.contextId),
+          registry.contexts.find((context) => context.id === intent.contextId)?.roomId ?? "",
+        ),
+      );
+    case "removeRoom":
+      return Effect.succeed(intentPlan(hqRemoveRoom(registry, intent.roomId), intent.roomId));
+    case "setRoomParent":
+      return Effect.succeed(
+        intentPlan(hqSetRoomParent(registry, intent.roomId, intent.parentRoomId), intent.roomId),
+      );
+    case "restartRoomSession":
+      return Effect.succeed(
+        intentPlan(hqRestartRoomSession(registry, intent.roomId), intent.roomId),
+      );
+    case "removeTask":
+      return Effect.succeed(
+        intentPlan(
+          hqRemoveTask(registry, intent.taskId),
+          registry.tasks.find((task) => task.id === intent.taskId)?.roomId ?? "",
+        ),
+      );
+    case "requestRoomMembership":
+      return Effect.succeed(
+        intentPlan(
+          hqRegistryRequestRoomMembership(registry, intent.request),
+          intent.request.roomId,
+        ),
+      );
+    case "decideRoomMembership":
+      return Effect.succeed(
+        intentPlan(
+          hqRegistryDecideRoomMembershipWithEvent(
+            registry,
+            intent.requestId,
+            intent.state,
+            intent.at,
+          ),
+          registry.membershipRequests.find((request) => request.id === intent.requestId)?.roomId ??
+            "",
+        ),
+      );
+    case "setJoinPolicy":
+      return Effect.succeed(intentPlan({ ...registry, joinPolicy: intent.policy }, ""));
+    case "setWhitelist":
+      return Effect.succeed(intentPlan({ ...registry, whitelist: [...intent.keys] }, ""));
+    case "resetRegistry":
+      // Mirrors the settings panel's "Reset": the saved contacts and rooms are cleared
+      // wholesale so HQ falls back to the built-in directory on the next read. The write
+      // revision is carried over so the bump in the write path stays monotonic (R11).
+      return Effect.succeed(
+        intentPlan(
+          {
+            agents: [],
+            rooms: [],
+            membershipRequests: [],
+            tasks: [],
+            contexts: [],
+            internalMessages: [],
+            events: [],
+            observations: [],
+            ...(registry.revision === undefined ? {} : { revision: registry.revision }),
+          },
+          "",
+        ),
+      );
   }
 };
 
@@ -160,7 +263,8 @@ export const submitHqRegistryIntent = (intent: HqRegistryIntent) =>
 
 /**
  * Lightweight read mark: merge readMarks[roomId] latest-wins by `at` inside the lock. Returns only
- * {accepted} — never the whole registry — so a read mark cannot clobber concurrent intent writes.
+ * {accepted, revision} — never the whole registry — so a read mark cannot clobber concurrent intent
+ * writes, and the client can still advance its acked write revision.
  */
 export const markHqRegistryRead = (input: HqMarkReadInput) =>
   persistRegistryChange((registry) =>
@@ -169,7 +273,8 @@ export const markHqRegistryRead = (input: HqMarkReadInput) =>
       registry: hqRegistryMarkReadAt(registry, input.roomId, input.messageId, input.at),
       roomId: input.roomId,
       rows: [],
-      finish: (): Effect.Effect<HqMarkReadResult> => Effect.succeed({ accepted: true }),
+      finish: (persisted: HqRegistry): Effect.Effect<HqMarkReadResult> =>
+        Effect.succeed({ accepted: true, revision: persisted.revision ?? 0 }),
     }),
   );
 
@@ -194,3 +299,126 @@ export const commitWholeRegistry = (incoming: HqRegistry) =>
       finish: () => Effect.void,
     });
   });
+
+/**
+ * The transforms below mirror `apps/web/src/hq/registry.ts` (same shapes, case for case); the web
+ * UI applies them optimistically before these results land, so optimistic view and server truth
+ * agree on every intent. Parity is pinned by tests on both sides.
+ */
+function hqRemoveRoom(registry: HqRegistry, id: string): HqRegistry {
+  return {
+    ...registry,
+    rooms: registry.rooms.filter((room) => room.id !== id),
+    tasks: registry.tasks.filter((task) => task.roomId !== id),
+    contexts: registry.contexts.map((context) => {
+      if (context.roomId !== id) return context;
+      const { roomId: _dropped, ...rest } = context;
+      return rest;
+    }),
+    membershipRequests: registry.membershipRequests.filter((request) => request.roomId !== id),
+    events: registry.events.filter((event) => event.roomId !== id),
+  };
+}
+
+/** Room ids below `id` in the room tree; guards `setRoomParent` against cycles. */
+function hqRoomDescendantIds(rooms: HqRegistry["rooms"], id: string): ReadonlySet<string> {
+  const out = new Set<string>();
+  const frontier = [id];
+  while (frontier.length > 0) {
+    const current = frontier.pop() as string;
+    for (const room of rooms) {
+      if (room.parentRoomId === current && !out.has(room.id)) {
+        out.add(room.id);
+        frontier.push(room.id);
+      }
+    }
+  }
+  return out;
+}
+
+function hqSetRoomParent(
+  registry: HqRegistry,
+  roomId: string,
+  parentRoomId: string | null,
+): HqRegistry {
+  if (parentRoomId !== null) {
+    if (parentRoomId === roomId) return registry;
+    if (hqRoomDescendantIds(registry.rooms, roomId).has(parentRoomId)) return registry;
+    if (!registry.rooms.some((room) => room.id === parentRoomId)) return registry;
+  }
+  return {
+    ...registry,
+    rooms: registry.rooms.map((room) => {
+      if (room.id !== roomId) return room;
+      if (parentRoomId === null) {
+        if (room.parentRoomId === undefined) return room;
+        const { parentRoomId: _dropped, ...rest } = room;
+        return rest;
+      }
+      return { ...room, parentRoomId };
+    }),
+  };
+}
+
+/** A group room's session thread is disposable; a direct room's thread is its contact's seat. */
+function hqRestartRoomSession(registry: HqRegistry, roomId: string): HqRegistry {
+  const target = registry.rooms.find((room) => room.id === roomId);
+  if (target === undefined || target.kind === "direct") return registry;
+  return {
+    ...registry,
+    rooms: registry.rooms.map((room) =>
+      room.id === roomId
+        ? { ...room, threadId: ThreadId.make(`mcp:${NodeCrypto.randomUUID()}`) }
+        : room,
+    ),
+  };
+}
+
+function hqUpsertContext(
+  registry: HqRegistry,
+  context: HqRegistry["contexts"][number],
+): HqRegistry {
+  const exists = registry.contexts.some((current) => current.id === context.id);
+  return {
+    ...registry,
+    contexts: exists
+      ? registry.contexts.map((current) => (current.id === context.id ? context : current))
+      : [...registry.contexts, context],
+  };
+}
+
+function hqRemoveContext(registry: HqRegistry, id: string): HqRegistry {
+  return {
+    ...registry,
+    contexts: registry.contexts.filter((context) => context.id !== id),
+    // Traffic to or from a removed instance has no living endpoint left.
+    internalMessages: registry.internalMessages.filter(
+      (message) => message.fromContextId !== id && message.toContextId !== id,
+    ),
+  };
+}
+
+function hqSetContextStatus(
+  registry: HqRegistry,
+  id: string,
+  status: HqRegistry["contexts"][number]["status"],
+): HqRegistry {
+  return {
+    ...registry,
+    contexts: registry.contexts.map((context) =>
+      context.id === id ? { ...context, status } : context,
+    ),
+  };
+}
+
+/** Forget one identity's whole internal bus (e.g. after a hand-off or drain). */
+function hqClearInternalMessages(registry: HqRegistry, agentKey: string): HqRegistry {
+  return {
+    ...registry,
+    internalMessages: registry.internalMessages.filter((message) => message.agentKey !== agentKey),
+  };
+}
+
+function hqRemoveTask(registry: HqRegistry, id: string): HqRegistry {
+  return { ...registry, tasks: registry.tasks.filter((task) => task.id !== id) };
+}

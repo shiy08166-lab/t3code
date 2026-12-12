@@ -1,4 +1,4 @@
-import { EMPTY_HQ_REGISTRY, ThreadId } from "@t3tools/contracts";
+import { EMPTY_HQ_REGISTRY, ThreadId, type HqRegistry } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -7,6 +7,7 @@ import {
   hqRegistryCreateGroup,
   hqRegistryOpenDirectRoom,
   hqRegistryRestartRoomSession,
+  hqRegistryToEditable,
   resolveHqRegistry,
   type HqAgent,
 } from "./registry";
@@ -65,7 +66,10 @@ describe("resolveHqRegistry capabilityTags defaults (Step 2)", () => {
       model: "m",
       color: "#000000",
     };
-    const view = resolveHqRegistry({ ...EMPTY_HQ_REGISTRY, agents: [byo], rooms: HQ_ROOMS });
+    // A room the BYO contact lives in; the built-in rooms' members are all absent from this
+    // roster, so they are ghosts and would fall the view back to the built-in registry.
+    const rooms = hqRegistryOpenDirectRoom(EMPTY_HQ_REGISTRY, byo).rooms;
+    const view = resolveHqRegistry({ ...EMPTY_HQ_REGISTRY, agents: [byo], rooms });
     expect(view.agents.find((agent) => agent.key === "byo")?.capabilityTags).toEqual(["code"]);
   });
 
@@ -73,5 +77,97 @@ describe("resolveHqRegistry capabilityTags defaults (Step 2)", () => {
     const edited: HqAgent = { ...HQ_AGENTS[1]!, capabilityTags: ["review"] };
     const view = resolveHqRegistry({ ...EMPTY_HQ_REGISTRY, agents: [edited], rooms: HQ_ROOMS });
     expect(view.agents.find((agent) => agent.key === "claude")?.capabilityTags).toEqual(["review"]);
+  });
+});
+
+describe("hqRegistryToEditable revision and mark-read stamps", () => {
+  const dsh: HqAgent = {
+    key: "dsh",
+    name: "DeepSeek Harness",
+    shortName: "DSH",
+    seatThreadId: ThreadId.make("mcp:seat-dsh"),
+    model: "deepseek-v4",
+    color: "#4356ff",
+  };
+
+  it("carries the write revision and keeps only live-room `at` stamps", () => {
+    const saved: HqRegistry = {
+      ...EMPTY_HQ_REGISTRY,
+      agents: [dsh],
+      rooms: [
+        {
+          id: "g1",
+          name: "Room",
+          threadId: ThreadId.make("mcp:seat-g1"),
+          kind: "group",
+          memberKeys: ["dsh"],
+        },
+      ],
+      revision: 7,
+      readMarkAt: { g1: 123, "gone-room": 999 },
+    };
+    const editable = hqRegistryToEditable(saved);
+    expect(editable.revision).toBe(7);
+    // A stamp for a room that left the view is not carried into the editable snapshot.
+    expect(editable.readMarkAt).toEqual({ g1: 123 });
+  });
+});
+
+describe("resolveHqRegistry ghost rooms", () => {
+  const dsh: HqAgent = {
+    key: "dsh",
+    name: "DeepSeek Harness",
+    shortName: "DSH",
+    seatThreadId: ThreadId.make("mcp:seat-dsh"),
+    model: "deepseek-v4",
+    color: "#4356ff",
+  };
+
+  it("drops a group whose members are all gone and leaves the rest alone", () => {
+    const saved: HqRegistry = {
+      ...EMPTY_HQ_REGISTRY,
+      agents: [dsh],
+      rooms: [
+        {
+          id: "ghost",
+          name: "Ghost",
+          threadId: ThreadId.make("mcp:seat-ghost"),
+          kind: "group",
+          memberKeys: ["gone-1", "gone-2"],
+        },
+        {
+          id: "live",
+          name: "Live",
+          threadId: ThreadId.make("mcp:seat-live"),
+          kind: "group",
+          memberKeys: ["gone-1", "dsh"],
+        },
+        {
+          id: "open",
+          name: "Open",
+          threadId: ThreadId.make("mcp:seat-open"),
+          kind: "group",
+          memberKeys: [],
+        },
+        {
+          id: "dm-live",
+          name: "DM",
+          threadId: ThreadId.make("mcp:seat-dm-live"),
+          kind: "direct",
+          agentKey: "dsh",
+        },
+        {
+          id: "dm-gone",
+          name: "DM gone",
+          threadId: ThreadId.make("mcp:seat-dm-gone"),
+          kind: "direct",
+          agentKey: "gone-1",
+        },
+      ],
+    };
+    const view = resolveHqRegistry(saved);
+    // "ghost" is the item-7 rule; "dm-gone" is the pre-existing direct-room rule; a group
+    // with no members at all is open, not a ghost, and a live member keeps the room.
+    expect(view.rooms.map((room) => room.id).sort()).toEqual(["dm-live", "live", "open"]);
   });
 });

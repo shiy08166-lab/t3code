@@ -184,8 +184,9 @@ function hqLedgerView(
 
 /**
  * A saved registry may name a contact that no longer exists (or was never written),
- * so drop direct rooms without a member and rooms that duplicate an id. Anything that
- * leaves no usable room falls back to the built-in registry instead of an empty HQ.
+ * so drop direct rooms without a member, group rooms whose members are all gone, and
+ * rooms that duplicate an id. Anything that leaves no usable room falls back to the
+ * built-in registry instead of an empty HQ.
  */
 export function resolveHqRegistry(saved: HqRegistry | null | undefined): HqRegistryView {
   const agents = saved && saved.agents.length > 0 ? saved.agents : null;
@@ -207,6 +208,15 @@ export function resolveHqRegistry(saved: HqRegistry | null | undefined): HqRegis
   const seenRoomIds = new Set<string>();
   const resolvedRooms = (rooms ?? HQ_ROOMS).filter((room) => {
     if (room.kind === "direct" && !agentKeys.has(room.agentKey)) return false;
+    // A group whose members are all gone is a ghost of a deleted roster: nobody can ever
+    // post in it again, so it leaves the view instead of haunting the sidebar.
+    if (
+      room.kind === "group" &&
+      room.memberKeys.length > 0 &&
+      room.memberKeys.every((key) => !agentKeys.has(key))
+    ) {
+      return false;
+    }
     if (seenRoomIds.has(room.id)) return false;
     seenRoomIds.add(room.id);
     return true;
@@ -516,11 +526,14 @@ export function hqRegistryRestartRoomSession(registry: HqRegistry, roomId: strin
 }
 
 /** An editable snapshot of what HQ currently shows (saved registry or the built-in one).
- *  The message log, read marks, moderator and join policy travel with it, so saving
- *  the registry forms never wipes what the rooms remember. */
+ *  The message log, read marks, moderator, join policy, the write revision and the markRead
+ *  `at` stamps travel with it: saving the registry forms never wipes what the rooms remember,
+ *  and the write funnel keeps the R11 revision guard and the mark-read landing anchor. */
 export function hqRegistryToEditable(saved: HqRegistry | null | undefined): HqRegistry {
   const view = resolveHqRegistry(saved);
+  const roomIds = new Set(view.rooms.map((room) => room.id));
   return {
+    ...(saved?.revision === undefined ? {} : { revision: saved.revision }),
     agents: view.agents.map((agent) => ({ ...agent })),
     rooms: view.rooms.map((room) => ({ ...room })),
     membershipRequests: view.membershipRequests.map((request) => ({ ...request })),
@@ -531,6 +544,13 @@ export function hqRegistryToEditable(saved: HqRegistry | null | undefined): HqRe
     observations: view.observations.map((observation) => ({ ...observation })),
     messages: view.messages.map((row) => ({ ...row, mentions: [...row.mentions] })),
     readMarks: { ...view.readMarks },
+    ...(saved?.readMarkAt === undefined
+      ? {}
+      : {
+          readMarkAt: Object.fromEntries(
+            Object.entries(saved.readMarkAt).filter(([roomId]) => roomIds.has(roomId)),
+          ),
+        }),
     ...(view.moderator === undefined ? {} : { moderator: { ...view.moderator } }),
     joinPolicy: view.joinPolicy,
     whitelist: [...view.whitelist],

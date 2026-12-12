@@ -3,34 +3,18 @@ import { msg } from "gt-react";
 import { Fragment, useState } from "react";
 import { useGT } from "gt-react";
 
-import { usePrimarySettings, useUpdatePrimarySettings } from "../../hooks/useSettings";
 import {
   HQ_TASK_TRANSITIONS,
   hqAgentCapabilities,
   hqAgentTransport,
   hqInternalMessagesForAgent,
   hqMembershipRequestsForRoom,
-  hqRegistryAddAgent,
-  hqRegistryAppendInternalMessage,
-  hqRegistryClearInternalMessages,
-  hqRegistryDecideRoomMembershipWithEvent,
-  hqRegistryRemoveAgent,
-  hqRegistryRemoveContext,
-  hqRegistryRemoveTask,
-  hqRegistryRequestRoomMembership,
-  hqRegistrySetContextStatus,
-  hqRegistrySetTaskStatus,
-  hqRegistryUpsertContext,
-  hqRegistryUpsertTask,
-  hqRegistryRemoveRoom,
-  hqRegistrySetRoomParent,
-  hqRegistryToEditable,
-  hqRegistryUpsertAgent,
-  hqRegistryUpsertRoom,
   hqRoomParentOptions,
   hqRoomRole,
   hqRoomTree,
 } from "../../hq/registry";
+import { useHqRegistryWrite } from "../../hooks/useHqRegistryWrite";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import type {
   HqAgent,
   HqContext,
@@ -162,9 +146,13 @@ function NameField({
  */
 export function HqRegistrySettingsPanel() {
   const gt = useGT();
-  const saved = usePrimarySettings((settings) => settings.hqRegistry);
-  const updateSettings = useUpdatePrimarySettings();
-  const registry = hqRegistryToEditable(saved);
+  // Step 5: every edit queues one intent (settings keep replace-the-built-in semantics,
+  // so no materializeBuiltIn here). `editable` stays the raw registry + queued writes.
+  const {
+    editable: registry,
+    error: writeError,
+    submitIntent,
+  } = useHqRegistryWrite(usePrimaryEnvironmentId());
   const tree = hqRoomTree(registry.rooms);
   const [newAgentKey, setNewAgentKey] = useState("");
   const [newAgentName, setNewAgentName] = useState("");
@@ -184,7 +172,7 @@ export function HqRegistrySettingsPanel() {
       transport: "mcp-seat",
       admission: "admitted",
     };
-    save(hqRegistryAddAgent(registry, agent));
+    submitIntent({ type: "addAgent", agent });
     setNewAgentKey("");
     setNewAgentName("");
     setNewAgentThread("");
@@ -205,7 +193,7 @@ export function HqRegistrySettingsPanel() {
       status: "proposed",
       ...(newTaskAgentKey.length > 0 ? { agentKey: newTaskAgentKey } : {}),
     };
-    save(hqRegistryUpsertTask(registry, task));
+    submitIntent({ type: "upsertTask", task });
     setNewTaskTitle("");
   };
   const [newContextAgentKey, setNewContextAgentKey] = useState(registry.agents[0]?.key ?? "");
@@ -228,7 +216,7 @@ export function HqRegistrySettingsPanel() {
       ...(workdir.length > 0 ? { workdir } : {}),
       ...(branch.length > 0 ? { branch } : {}),
     };
-    save(hqRegistryUpsertContext(registry, context));
+    submitIntent({ type: "upsertContext", context });
     setNewContextName("");
     setNewContextThread("");
     setNewContextWorkdir("");
@@ -242,16 +230,14 @@ export function HqRegistrySettingsPanel() {
   const newRoomIdTaken = registry.rooms.some((room) => room.id === newRoomId);
   const addRoom = () => {
     if (newRoomId.length === 0 || newRoomIdTaken) return;
-    save(
-      hqRegistryUpsertRoom(
-        registry,
-        buildSubroom(
-          newRoomId,
-          newRoomParent === TOP_LEVEL ? undefined : newRoomParent,
-          newRoomMembers,
-        ),
+    submitIntent({
+      type: "createRoom",
+      room: buildSubroom(
+        newRoomId,
+        newRoomParent === TOP_LEVEL ? undefined : newRoomParent,
+        newRoomMembers,
       ),
-    );
+    });
     setNewRoomName("");
     setNewRoomParent(TOP_LEVEL);
     setNewRoomMembers([]);
@@ -260,7 +246,10 @@ export function HqRegistrySettingsPanel() {
   const invite = (roomId: string) => {
     const agentKey = invitePick[roomId];
     if (!agentKey) return;
-    save(hqRegistryRequestRoomMembership(registry, buildMembershipRequest(roomId, agentKey)));
+    submitIntent({
+      type: "requestRoomMembership",
+      request: buildMembershipRequest(roomId, agentKey),
+    });
     setInvitePick((current) => ({ ...current, [roomId]: "" }));
   };
   const [busFromId, setBusFromId] = useState("");
@@ -284,11 +273,8 @@ export function HqRegistrySettingsPanel() {
       busKind,
       body,
     );
-    save(hqRegistryAppendInternalMessage(registry, message));
+    submitIntent({ type: "appendInternalMessage", message });
     setBusBody("");
-  };
-  const save = (next: ReturnType<typeof hqRegistryToEditable>) => {
-    updateSettings({ hqRegistry: next });
   };
   const busFeed = busFrom
     ? hqInternalMessagesForAgent(registry.internalMessages, busFrom.agentKey)
@@ -296,6 +282,15 @@ export function HqRegistrySettingsPanel() {
 
   return (
     <SettingsPageContainer>
+      {writeError !== null ? (
+        <div
+          role="alert"
+          data-hq-write-error
+          className="border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive"
+        >
+          {gt("A contact or room change failed to save")}: {writeError}
+        </div>
+      ) : null}
       <SettingsSection id="hq-contacts" title={gt("Contacts")}>
         {registry.agents.length === 0 ? (
           <SettingsRow
@@ -325,19 +320,19 @@ export function HqRegistrySettingsPanel() {
                   <NameField
                     label={gt("Contact name") + " " + agent.key}
                     value={agent.name}
-                    onCommit={(name) => save(hqRegistryUpsertAgent(registry, { ...agent, name }))}
+                    onCommit={(name) =>
+                      submitIntent({ type: "addAgent", agent: { ...agent, name } })
+                    }
                   />
                   <HqMachineSelect
                     label={gt("Machine") + " " + agent.key}
                     value={agent.environmentId}
                     onChange={(environmentId) => {
                       const { environmentId: _previous, ...rest } = agent;
-                      save(
-                        hqRegistryUpsertAgent(
-                          registry,
-                          environmentId === undefined ? rest : { ...rest, environmentId },
-                        ),
-                      );
+                      submitIntent({
+                        type: "addAgent",
+                        agent: environmentId === undefined ? rest : { ...rest, environmentId },
+                      });
                     }}
                   />
                   <Button
@@ -345,7 +340,7 @@ export function HqRegistrySettingsPanel() {
                     size="xs"
                     variant="ghost-destructive"
                     aria-label={gt("Remove") + " " + agent.name}
-                    onClick={() => save(hqRegistryRemoveAgent(registry, agent.key))}
+                    onClick={() => submitIntent({ type: "removeAgent", agentKey: agent.key })}
                   >
                     {gt("Remove")}
                   </Button>
@@ -444,7 +439,11 @@ export function HqRegistrySettingsPanel() {
                       onValueChange={(value) => {
                         const nextParent =
                           typeof value === "string" && value.length > 0 ? value : null;
-                        save(hqRegistrySetRoomParent(registry, room.id, nextParent));
+                        submitIntent({
+                          type: "setRoomParent",
+                          roomId: room.id,
+                          parentRoomId: nextParent,
+                        });
                       }}
                     >
                       <SelectTrigger
@@ -473,14 +472,16 @@ export function HqRegistrySettingsPanel() {
                     <NameField
                       label={gt("Room name") + " " + room.id}
                       value={room.name}
-                      onCommit={(name) => save(hqRegistryUpsertRoom(registry, { ...room, name }))}
+                      onCommit={(name) =>
+                        submitIntent({ type: "renameRoom", roomId: room.id, name })
+                      }
                     />
                     <Button
                       type="button"
                       size="xs"
                       variant="ghost-destructive"
                       aria-label={gt("Remove") + " " + room.name}
-                      onClick={() => save(hqRegistryRemoveRoom(registry, room.id))}
+                      onClick={() => submitIntent({ type: "removeRoom", roomId: room.id })}
                     >
                       {gt("Remove")}
                     </Button>
@@ -570,14 +571,12 @@ export function HqRegistrySettingsPanel() {
                                 size="xs"
                                 aria-label={gt("Approve") + " " + invitee + " " + room.id}
                                 onClick={() =>
-                                  save(
-                                    hqRegistryDecideRoomMembershipWithEvent(
-                                      registry,
-                                      entry.id,
-                                      "approved",
-                                      Date.now(),
-                                    ),
-                                  )
+                                  submitIntent({
+                                    type: "decideRoomMembership",
+                                    requestId: entry.id,
+                                    state: "approved",
+                                    at: Date.now(),
+                                  })
                                 }
                               >
                                 {gt("Approve")}
@@ -588,14 +587,12 @@ export function HqRegistrySettingsPanel() {
                                 variant="ghost-destructive"
                                 aria-label={gt("Reject") + " " + invitee + " " + room.id}
                                 onClick={() =>
-                                  save(
-                                    hqRegistryDecideRoomMembershipWithEvent(
-                                      registry,
-                                      entry.id,
-                                      "rejected",
-                                      Date.now(),
-                                    ),
-                                  )
+                                  submitIntent({
+                                    type: "decideRoomMembership",
+                                    requestId: entry.id,
+                                    state: "rejected",
+                                    at: Date.now(),
+                                  })
                                 }
                               >
                                 {gt("Reject")}
@@ -739,14 +736,13 @@ export function HqRegistrySettingsPanel() {
                       disabled={HQ_TASK_TRANSITIONS[task.status].length === 0}
                       onValueChange={(value) => {
                         const dispatchRef = taskDispatchRefs[task.id]?.trim();
-                        save(
-                          hqRegistrySetTaskStatus(
-                            registry,
-                            task.id,
-                            value as HqTask["status"],
-                            dispatchRef ? { providerRef: dispatchRef, at: Date.now() } : undefined,
-                          ),
-                        );
+                        submitIntent({
+                          type: "taskAction",
+                          taskId: task.id,
+                          status: value as HqTask["status"],
+                          at: Date.now(),
+                          ...(dispatchRef ? { providerRef: dispatchRef } : {}),
+                        });
                       }}
                     >
                       <SelectTrigger
@@ -773,7 +769,7 @@ export function HqRegistrySettingsPanel() {
                       size="xs"
                       variant="ghost-destructive"
                       aria-label={gt("Remove") + " " + task.title}
-                      onClick={() => save(hqRegistryRemoveTask(registry, task.id))}
+                      onClick={() => submitIntent({ type: "removeTask", taskId: task.id })}
                     >
                       {gt("Remove")}
                     </Button>
@@ -881,13 +877,11 @@ export function HqRegistrySettingsPanel() {
                     <Select
                       value={context.status}
                       onValueChange={(value) =>
-                        save(
-                          hqRegistrySetContextStatus(
-                            registry,
-                            context.id,
-                            value as HqContext["status"],
-                          ),
-                        )
+                        submitIntent({
+                          type: "setContextStatus",
+                          contextId: context.id,
+                          status: value as HqContext["status"],
+                        })
                       }
                     >
                       <SelectTrigger
@@ -916,7 +910,7 @@ export function HqRegistrySettingsPanel() {
                       size="xs"
                       variant="ghost-destructive"
                       aria-label={gt("Remove") + " " + context.id}
-                      onClick={() => save(hqRegistryRemoveContext(registry, context.id))}
+                      onClick={() => submitIntent({ type: "removeContext", contextId: context.id })}
                     >
                       {gt("Remove")}
                     </Button>
@@ -1126,7 +1120,8 @@ export function HqRegistrySettingsPanel() {
               disabled={!busFrom}
               aria-label={gt("Clear internal")}
               onClick={() => {
-                if (busFrom) save(hqRegistryClearInternalMessages(registry, busFrom.agentKey));
+                if (busFrom)
+                  submitIntent({ type: "clearInternalMessages", agentKey: busFrom.agentKey });
               }}
             >
               {gt("Clear")}
@@ -1145,18 +1140,7 @@ export function HqRegistrySettingsPanel() {
               type="button"
               size="xs"
               variant="secondary"
-              onClick={() =>
-                save({
-                  agents: [],
-                  rooms: [],
-                  membershipRequests: [],
-                  tasks: [],
-                  contexts: [],
-                  internalMessages: [],
-                  events: [],
-                  observations: [],
-                })
-              }
+              onClick={() => submitIntent({ type: "resetRegistry" })}
             >
               {gt("Reset")}
             </Button>
