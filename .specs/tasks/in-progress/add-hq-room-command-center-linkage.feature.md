@@ -832,7 +832,7 @@ Wave 10 ─ [19]
   - **预算（R9）**：
     - [unit] Given 本步新增 2 工具，When AgentContextBudget.test.ts，Then 通过（第 3 工具 scoop 留 Step 13）。
 
-#### Step 10 — 单向镜像桥（C1 + C7 + M6，KD2）
+#### Step 10 — 单向镜像桥（C1 + C7 + M6，KD2） [DONE — HqMirrorBridge.ts，R1 交错测试+AC-17 负向+AC-20 折叠]
 
 - **目标**：子线程域事件→房间 ledger 行 + 任务生命周期；严格单向；禁言折叠；归档。
 - **产出**：`apps/server/src/orchestration-v2/HqMirrorBridge.ts` + `HqMirrorBridge.test.ts`；`server.ts:723–728` 接线。
@@ -1211,7 +1211,7 @@ Wave 10 ─ [19]
     - [component] Given 任务详情，When 渲染，Then 舀入可见（dispatch 记录）+ exact 文案「群聊是给人看的公告板，agent 在独立小隔间里干活，互不污染」。
     - [component] Given agent 完整上下文，When 详情面板，Then 绝不渲染完整上下文（负向断言）。
 
-#### Step 17 — Web 设置（M14）
+#### Step 17 — Web 设置（M14） [DONE — 主持人/capability/BYO transport + seat 状态 UI（fixture），真 bootstrap 验证归 18]
 
 - **目标**：主持人 agent/model/promptProfile、能力标签编辑、bring-your-own 注册。
 - **产出**：`HqRegistrySettings.tsx`；浏览器测试 **`apps/web/src/components/settings/HqRegistrySettings.browser.test.tsx`**（vite browser playwright，setup=`apps/web/test/browserSetup.ts`）。
